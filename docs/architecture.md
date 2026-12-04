@@ -412,8 +412,11 @@ table is for.
 
 ### Also emitted
 
-`ingest.heartbeat.ws`, `ingest.heartbeat.http`, `ingest.metrics.ws` (counts, not
-rates — the snapshot's `SampledAt` is what turns two reads into a rate);
+`ingest.heartbeat.ws`, `ingest.heartbeat.http`, `ingest.metrics.ws`,
+`ingest.metrics.http` (counts, not rates — the snapshot's `SampledAt` is what
+turns two reads into a rate; the last of the four is the newest, and
+`api/handlers_test.go` fails if an accepted report stops moving it or a refused
+one starts to);
 `session.end` (where a viewer socket closing visibly ends a session);
 `alert.eval.latency` (the histogram 2.5-8's release gate reads);
 `redis.degraded.transitions`, `redis.recovered.transitions`, `redis.degraded` (the
@@ -423,7 +426,7 @@ failing, and 400 counts reads as 400 incidents); and the
 
 ### Declared, not emitted
 
-`ingest.metrics.http`, `session.start`, `deploy.queued.depth`, `deploy.outcome`,
+`session.start`, `deploy.queued.depth`, `deploy.outcome`,
 and `db.pool.{open,idle,in_use,max_open,wait_total,wait_duration_ms}`. Each is
 marked in the source with the reason and the task that owns the call site. They are
 named so the vocabulary is settled once; **no consumer may present them as a

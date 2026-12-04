@@ -18,6 +18,7 @@ import (
 
 	"ourway/server/alerts"
 	"ourway/server/auth"
+	"ourway/server/metrics"
 	"ourway/server/models"
 	"ourway/server/store"
 	"ourway/server/ws"
@@ -388,14 +389,16 @@ func TestMetricsEndpoint(t *testing.T) {
 		t.Fatalf("failed to create device: %v", err)
 	}
 
-	metrics := models.Metrics{
+	// Not `metrics`: that is the package asserted on below, and a local with the
+	// package's name is the trap this change exists to close.
+	payload := models.Metrics{
 		CPU: 75.5, RAM: 60.2, DiskUsage: 45.0,
 		RAMUsed: 6 * 1024 * 1024 * 1024, RAMTotal: 10 * 1024 * 1024 * 1024,
 		Processes: 150, Uptime: 86400,
 	}
 
 	t.Run("successful metrics report", func(t *testing.T) {
-		body, _ := json.Marshal(metrics)
+		body, _ := json.Marshal(payload)
 		req, _ := http.NewRequest("POST", ts.URL+"/api/agent/metrics", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Device-Key", "metrics-device-key")
@@ -412,7 +415,7 @@ func TestMetricsEndpoint(t *testing.T) {
 	})
 
 	t.Run("high CPU generates alert", func(t *testing.T) {
-		highCPUMetrics := metrics
+		highCPUMetrics := payload
 		highCPUMetrics.CPU = 95.0
 
 		body, _ := json.Marshal(highCPUMetrics)
@@ -449,6 +452,71 @@ func TestMetricsEndpoint(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestMetricsEndpointCountsHTTPIngest pins `ingest.metrics.http`, the counter that
+// sat declared-and-unmoved because `ReportMetrics` bound its payload into a local
+// named `metrics`, shadowing the package for the rest of that function. A rename
+// alone would compile either way, so what is pinned here is the number: it moves
+// when a device reports, and it does not move when a report is refused.
+func TestMetricsEndpointCountsHTTPIngest(t *testing.T) {
+	ts, st, _ := newTestServer(t)
+
+	const deviceKey = "ingest-counter-device-key"
+	if err := st.Devices.Create(&models.Device{
+		ID:        uuid.New().String(),
+		Name:      "ingest-counter",
+		Hostname:  "ingest-counter",
+		OS:        "linux",
+		Arch:      "amd64",
+		Status:    "online",
+		DeviceKey: deviceKey,
+	}); err != nil {
+		t.Fatalf("failed to create device: %v", err)
+	}
+
+	body, _ := json.Marshal(models.Metrics{CPU: 12.5, RAM: 30.0})
+
+	// The registry is process-global and other tests in this package report
+	// metrics as well, so the assertion is a delta over this request, not a total.
+	before := metrics.Value(metrics.IngestMetricsHTTP, nil)
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/agent/metrics", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Device-Key", deviceKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("metrics request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected 200, got %d: %s", resp.StatusCode, string(bodyBytes))
+	}
+
+	if after := metrics.Value(metrics.IngestMetricsHTTP, nil); after < before+1 {
+		t.Errorf("ingest.metrics.http went %v -> %v: an accepted HTTP metrics report must move it", before, after)
+	}
+
+	// …and a report that never reached a device must **not** move it. Without
+	// this half, the counter would be free to count requests that 401'd, which is
+	// the same dishonesty as not counting the ones that worked.
+	failed := metrics.Value(metrics.IngestMetricsHTTP, nil)
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/agent/metrics", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Device-Key", "no-such-device-key")
+	badResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("metrics request failed: %v", err)
+	}
+	defer badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for an unknown device key, got %d", badResp.StatusCode)
+	}
+
+	if got := metrics.Value(metrics.IngestMetricsHTTP, nil); got != failed {
+		t.Errorf("ingest.metrics.http moved to %v on a rejected report; it counts reports that arrived **and** authenticated", got)
+	}
 }
 
 func TestJWTAuthMiddleware(t *testing.T) {
