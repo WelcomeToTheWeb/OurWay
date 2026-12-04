@@ -6,7 +6,16 @@
 # =============================================================================
 
 # Stage 1: Build the React application
-FROM node:22-alpine AS builder
+# Newest LTS, matching the `lts/*` the CI jobs ask for (build.yml, e2e.yml): the
+# bundle this stage produces is the bundle those jobs test, so the two must not
+# disagree about the runtime. Not the newest *tag* — 25 is out of support, its
+# alpine images stopped being rebuilt in April 2026, and an odd-numbered Current
+# line carries no upgrade obligation. This is the lane whose drift the 2026-11-14
+# audit in .github/dependabot.yml named as "node 22 against a 26 LTS"; the `node`
+# major ignore is gone, so keeping the image behind is a decision to re-make, not
+# a default. The runtime stage below is nginx, so this major reaches a deployed
+# container only through the bytes it builds.
+FROM node:26-alpine AS builder
 
 WORKDIR /app
 
