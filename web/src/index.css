@@ -485,6 +485,15 @@ h3 {
   .select {
     font-family: inherit;
     font-size: 13.5px;
+    /* A control whose width comes from its own content — a `w-auto` select
+       sized by the longest option it holds — must never be wider than the
+       column it sits in. The audit client filter proved it: the options are
+       tenant names, and an operator on a phone with a long tenant name got a
+       page that panned 41px sideways to reach the rest of the filter bar,
+       which is the §8 defect ("a page that pans sideways to reach a column a
+       box could have scrolled") reached through a form control. Measured:
+       `#audit-client` grew to 431px in a 390px viewport. */
+    max-width: 100%;
     color: var(--text-primary);
     background: var(--bg-card);
     border: 1px solid var(--rule-strong);

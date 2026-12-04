@@ -611,7 +611,17 @@ on one database reuses the units, the tenants and the technician accounts of the
 first, and each fixture ends up with one more unit, one more grant, one more
 acknowledged alert, one more audit row than the spec asserts. `OURWAY_E2E_RUN_ID`
 makes the seed run-scoped — unit names, hostnames, private IPs and update titles
-carry it — and the `test` subcommand gives every run a fresh value. The specs' own
+carry it — and the `test` subcommand gives every run a fresh value. CI sets one too
+(`OURWAY_E2E_RUN_ID: ${{ github.run_id }}` in `.github/workflows/e2e.yml`), which is
+not for isolation — a job's database is already fresh — but because the tag makes the
+fixture names ~14 characters longer, and those names are *measured*: the shift bar's
+squeeze order and the audit filter bar are asserted against the widths the names
+produce. A job that only ever runs the short names is a job that does not check that
+half of the responsive suite, which is how two real defects survived green CI:
+an unbounded identity block starved the scope chip to a 20px empty pill at 1280, and
+a `w-auto` select sized by a tenant name panned the audit page 41px at 390. Both are
+`DESIGN.md` §8 defects, both are recorded there, and both are visible only at the
+longer lengths. The specs' own
 fixtures (the tenants in `clients.spec.ts`, `tenancy.spec.ts`, `audit.spec.ts`,
 and the accounts they create) carry the same suffix for the same reason: a fixed
 name is a fixture that collides with its own previous run, and Playwright's strict

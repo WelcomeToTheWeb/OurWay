@@ -246,7 +246,12 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          # The newest LTS major, not a frozen one: the console is built and
+          # tested on whatever Node operators are running, and a pin here is how
+          # a runtime generation gap turns into 198 red tests that point at
+          # nothing in the diff. Node's Web Storage global is exactly that gap
+          # (web/src/test/setup.ts carries the shim that closed it).
+          node-version: lts/*
           cache: npm
           cache-dependency-path: web/package-lock.json
 

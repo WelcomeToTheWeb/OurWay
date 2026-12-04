@@ -65,7 +65,16 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          # Newest LTS, matching the tests job: the console bundle and the
+          # Playwright runner here are the ones a deployment is built with, so
+          # the two jobs must not disagree about the runtime. Proven on Node 26
+          # (Lithium) against a live server: 32/32 e2e both with and without a
+          # run tag, 198/198 unit, tsc and vite build green, and the built bundle
+          # byte-identical (36 JS assets) to the same build on Node 22.23.5.
+          # Measured on a native stack — Postgres 18, Redis 8 — so the majors
+          # below are one generation ahead of this job's; the Node result does
+          # not depend on them.
+          node-version: lts/*
           cache: npm
           cache-dependency-path: web/package-lock.json
 
@@ -139,6 +148,16 @@ jobs:
           OURWAY_E2E_BASE_URL: http://localhost:3000
           OURWAY_E2E_API_URL: http://localhost:9090
           OURWAY_E2E_ENROLLMENT_SECRET: ${{ github.run_id }}-${{ github.run_number }}-e2e-enrollment
+          # Seed the suite's fixture names with a run tag, the shape
+          # `scripts/e2e-stack.sh test` seeds locally. It is not needed here for
+          # isolation — every job gets a fresh database — it is here because the
+          # tag makes the fixture names ~14 characters longer, and the names are
+          # what the shift bar measures. Without it CI only ever proved the short
+          # names and ran out of that evidence twice: an unbounded identity block
+          # starved the scope chip into an empty pill, and a `w-auto` select sized
+          # by a tenant name panned the audit page 41px sideways at 390px. Both
+          # were invisible at CI's fixture lengths. See DESIGN.md §8.
+          OURWAY_E2E_RUN_ID: ${{ github.run_id }}
         run: npm run test:e2e --prefix web -- --reporter=list
 
       - name: Upload report and traces

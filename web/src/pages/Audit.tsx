@@ -245,10 +245,18 @@ export function Audit() {
         <label className="cap cap-sm text-text-muted" htmlFor="audit-action">
           {t('audit.filterAction')}
         </label>
+        {/* Two controls, one rule. `min-w-0` is what lets the flex row shrink
+            them at all — a flex item's default floor is its min-content, and
+            for a select that is the widest option it holds, which in this row
+            is a tenant name. The `title` is what makes a clipped value
+            announced rather than merely cut (DESIGN.md §8): a native select
+            clips its closed value with no ellipsis of its own, so the full
+            text lives on the control. */}
         <select
           id="audit-action"
-          className="input w-auto"
+          className="input w-auto min-w-0"
           value={query.action ?? ''}
+          title={query.action || t('audit.filterActionAll')}
           onChange={(e) =>
             setSearchParams(withAuditParams(searchParams.toString(), { ...query, action: e.target.value }))
           }
@@ -266,8 +274,9 @@ export function Audit() {
         </label>
         <select
           id="audit-client"
-          className="input w-auto"
+          className="input w-auto min-w-0"
           value={clientFilter}
+          title={clients.find((c) => c.slug === clientFilter)?.name || t('audit.filterClientAll')}
           onChange={(e) => setSearchParams(withClientParam(searchParams.toString(), e.target.value))}
         >
           <option value="">{t('audit.filterClientAll')}</option>

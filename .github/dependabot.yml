@@ -152,10 +152,15 @@ updates:
         update-types: [version-update:semver-major]
       - dependency-name: redis
         update-types: [version-update:semver-major]
-      # node MAJOR moves the build runtime for web and needs the e2e suite
-      # re-proven, not just a green build.
-      - dependency-name: node
-        update-types: [version-update:semver-major]
+      # No `node` MAJOR entry here any more. The precondition it stated - "needs
+      # the e2e suite re-proven, not just a green build" - was met on 2026-12-03
+      # on Node 26 (Lithium): 32/32 e2e against a live server and PostgreSQL 18,
+      # 198/198 unit, tsc and vite build green, bundle byte-identical to the same
+      # build on Node 22.23.5. Measured on a native stack rather than in this
+      # image, which is why the bump itself stays a Dependabot PR: the e2e lane
+      # proves it on the alpine runtime. The workflows now ask for lts/*, so
+      # holding the image at 22 would re-create the drift this file's header
+      # names as the cost of a lane with no watcher: "node 22 against a 26 LTS".
 
   # CI. Majors included on purpose: an action MAJOR here is a runner change,
   # not an operator-facing upgrade, and this lane sat 2-3 majors stale with
