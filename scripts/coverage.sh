@@ -34,7 +34,7 @@ if [ ! -f "$BASELINE" ]; then
 fi
 
 measure() { # $1 = module directory
-  local dir="$1" profile
+  local dir="$1" profile log
   local -a extra=()
   if [ -n "${COVERAGE_GO_TEST_ARGS:-}" ]; then
     # Word-split, quoted on use: a -skip regex containing "|" must survive as
@@ -72,10 +72,28 @@ measure() { # $1 = module directory
         "${GO_IMAGE:-golang:1.26}" go "${cargs[@]}"
     fi
   }
-  if ! run_go test -coverprofile="$profile" ${extra[@]+"${extra[@]}"} ./... \
-      >"$TMP/$(basename "$dir").log" 2>&1; then
+  log="$TMP/$(basename "$dir").log"
+  if ! run_go test -coverprofile="$profile" ${extra[@]+"${extra[@]}"} ./... >"$log" 2>&1; then
     echo "coverage: tests failed in $dir — fix the tests before measuring coverage" >&2
-    tail -30 "$TMP/$(basename "$dir").log" >&2
+    # `go test` writes a failing package's summary at the end of that package's
+    # own output, and a chatty package writes hundreds of lines of its own log
+    # after the failure. A tail of the server run therefore said
+    #
+    #	FAIL	ourway/server/ws	0.609s
+    #
+    # and nothing else useful — twice — because a `--- FAIL: <name>` printed
+    # 290 lines earlier was never in the last 30 lines. Name the failures where
+    # ever they are, then show the first one with the context around it.
+    echo "coverage: what failed in $dir:" >&2
+    grep -E '^(--- )?FAIL|panic: |DATA RACE|test timed out|^# ' "$log" >&2 || true
+    first=$(grep -m1 -n '^--- FAIL' "$log" | cut -d: -f1 || true)
+    if [ -n "${first:-}" ]; then
+      echo "coverage: the first failure, with its context:" >&2
+      sed -n "${first},$((first + 40))p" "$log" >&2
+    else
+      echo "coverage: no test failure line — the last 30 lines instead:" >&2
+      tail -30 "$log" >&2
+    fi
     exit 1
   fi
   # go tool cover resolves package paths against the module, so it must run there.

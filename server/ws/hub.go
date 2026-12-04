@@ -142,14 +142,24 @@ type RedisPubSub struct {
 
 // Hub manages WebSocket connections and message broadcasting.
 type Hub struct {
-	clients    map[string]*Client
-	register   chan *Client
+	clients map[string]*Client
+	// Registration happens in the accepting handler, in `register`, before it
+	// goes on to do anything else for that connection; removal is queued, so the
+	// hub loop stays the only place an entry is dropped.
 	unregister chan *Client
 	broadcast  chan []byte
 	mu         sync.RWMutex
 	redis      *RedisPubSub // Optional Redis pub/sub for distributed broadcasting
 	reaperOnce sync.Once
-	Alerts     *alerts.Engine // Optional alert engine, evaluated on the WS metrics path
+
+	// The hub's background loops, and their shutdown. `stopSignals` are closed
+	// by Close to ask every loop to leave; `waitSignals` are closed by a loop
+	// once it has returned, and only for loops whose whole reason to exist is
+	// inside this hub — see Close for why that distinction is what decides it.
+	stopsOnce   sync.Once
+	stopSignals []chan struct{}
+	waitSignals []chan struct{}
+	Alerts      *alerts.Engine // Optional alert engine, evaluated on the WS metrics path
 
 	// instanceID uniquely identifies this server instance so Redis
 	// broadcasts can suppress their own loopback (M8).
@@ -179,7 +189,6 @@ type alertJob struct {
 func NewHub(webURL, wsOrigins string) *Hub {
 	h := &Hub{
 		clients:    make(map[string]*Client),
-		register:   make(chan *Client, 100),
 		unregister: make(chan *Client, 100),
 		broadcast:  make(chan []byte, 100),
 		instanceID: uuid.New().String(),
@@ -195,7 +204,6 @@ func NewHub(webURL, wsOrigins string) *Hub {
 func NewDistributedHub(redis *RedisPubSub, webURL, wsOrigins string) *Hub {
 	h := &Hub{
 		clients:    make(map[string]*Client),
-		register:   make(chan *Client, 1000),
 		unregister: make(chan *Client, 1000),
 		broadcast:  make(chan []byte, 1000),
 		redis:      redis,
@@ -229,22 +237,99 @@ func NewDistributedHub(redis *RedisPubSub, webURL, wsOrigins string) *Hub {
 	return h
 }
 
+// watchForShutdown records a background loop's stop channel, so that Close can
+// reach it however many loops the hub grows. Loops are started at construction,
+// but registration takes the hub lock anyway: a loop added after that would
+// otherwise be an unsynchronised append racing Close's read.
+func (h *Hub) watchForShutdown(stop chan struct{}) {
+	h.mu.Lock()
+	h.stopSignals = append(h.stopSignals, stop)
+	h.mu.Unlock()
+}
+
+// watchForExit records a loop's finished signal, which the loop itself closes as
+// its last act. Only a loop joins Close when everything it touches belongs to
+// the hub: Close must not come to depend on work it cannot unblock.
+func (h *Hub) watchForExit(finished chan struct{}) {
+	h.mu.Lock()
+	h.waitSignals = append(h.waitSignals, finished)
+	h.mu.Unlock()
+}
+
+// Close asks the hub's background loops to stop, and waits for the ones whose
+// work it owns outright.
+//
+// The waiting is the part that matters, and it is why this method exists at all.
+// Every loop reads through a store the hub does not own, and the process that
+// made the hub is allowed to close that store first: `main.go` closes its
+// database after the signal handlers return, and a test fixture's `t.Cleanup`
+// closes its SQLite file the moment the test body ends. Without a happens-before
+// edge between the two, a loop that was mid-query when the store went away keeps
+// querying. That is not hypothetical: the stale-device reaper ran `SELECT * FROM
+// devices` on a timer against stores that no longer existed, and the shutdown
+// response it got — `sql: database is closed`, once per tick, for as long as the
+// process lived — filled the log of every `server/api` test binary that had ever
+// served a WebSocket connection, while also marking those fixtures' devices
+// offline and taking their alert evaluations with it.
+//
+// The rule for a loop, then: select on `stop`, and if Close is to wait for it,
+// close its finished signal only after its last use of anything outside the hub
+// (see `runReaper`, whose `defer close(finished)` runs after the last query).
+//
+// `Run()` is deliberately not signalled. It owns the client map, and its clients
+// are told to leave by the process exiting or by connection deadlines; a hub
+// loop that stopped on demand would turn every in-flight `h.unregister` send on
+// `ServeHTTP`'s teardown path into a blocked send with a dead reader at the other
+// end, i.e. a shutdown that hangs on the socket it is trying to close. Adding
+// `Run()` to this list means giving that teardown somewhere to go first.
+//
+// `startAlertWorker` is signalled but not waited for: it calls
+// `alerts.Engine.Evaluate`, which can block on the *engine's* own queue after
+// that engine has been shut down, and `Close` must not hand over its deadline to
+// a component it does not own. A worker left behind at shutdown is bounded by the
+// process, and saying so here is the alternative to an unbounded wait.
+func (h *Hub) Close() {
+	h.stopsOnce.Do(func() {
+		h.mu.Lock()
+		stops, waits := h.stopSignals, h.waitSignals
+		h.stopSignals, h.waitSignals = nil, nil
+		h.mu.Unlock()
+
+		for _, stop := range stops {
+			close(stop)
+		}
+		for _, finished := range waits {
+			<-finished
+		}
+	})
+}
+
 // startAlertWorker runs the single consumer of h.alertEval. Alert
 // evaluation does its own DB writes; keeping it off the connection read
 // path means a slow database can't stall heartbeats (M5).
 func (h *Hub) startAlertWorker() {
+	stop := make(chan struct{})
+	h.watchForShutdown(stop)
 	go func() {
-		for job := range h.alertEval {
-			if h.Alerts == nil {
-				continue
+		for {
+			select {
+			case <-stop:
+				// A queued evaluation is dropped on purpose: it is asking about
+				// a device in a process that is on its way out, and the alert
+				// engine it would have written to is shutting down too.
+				return
+			case job := <-h.alertEval:
+				if h.Alerts == nil {
+					continue
+				}
+				// The latency the release gate reads (2.5-8: the alert
+				// engine's p95 must stay under the read deadline that produced
+				// M5) is measured here, on the worker's own clock, so a queue
+				// wait never shows up as a slow evaluation.
+				start := time.Now()
+				h.Alerts.Evaluate(job.metrics, job.deviceID, job.deviceName)
+				metrics.ObserveAlertEval(time.Since(start))
 			}
-			// The latency the release gate reads (2.5-8: the alert
-			// engine's p95 must stay under the read deadline that produced
-			// M5) is measured here, on the worker's own clock, so a queue
-			// wait never shows up as a slow evaluation.
-			start := time.Now()
-			h.Alerts.Evaluate(job.metrics, job.deviceID, job.deviceName)
-			metrics.ObserveAlertEval(time.Since(start))
 		}
 	}()
 }
@@ -318,20 +403,6 @@ func (h *Hub) handleRemoteBroadcast(data []byte) {
 func (h *Hub) Run() {
 	for {
 		select {
-		case client := <-h.register:
-			h.mu.Lock()
-			// The client map holds one entry per ID, so a connection that
-			// supersedes another (M7) must take the displaced one off the
-			// role gauge here. Its own unregister arrives later and is
-			// deliberately ignored below, so a gauge decremented only there
-			// would climb by one every time a unit reconnected.
-			if old, ok := h.clients[client.ID]; ok && old != client {
-				metrics.AddGauge(metrics.WSConnectionsActive, metrics.Labels{"role": old.Type}, -1)
-			}
-			h.clients[client.ID] = client
-			h.mu.Unlock()
-			metrics.AddGauge(metrics.WSConnectionsActive, metrics.Labels{"role": client.Type}, 1)
-			log.Printf("ws: client %s registered (%s)", client.ID, client.Type)
 		case client := <-h.unregister:
 			h.mu.Lock()
 			// Only unregister if the currently registered client for this
@@ -360,7 +431,7 @@ func (h *Hub) Run() {
 
 			// Publish to Redis for other instances. Fire-and-forget: run in
 			// a goroutine so a slow/stalled Redis can never block the Run
-			// loop (and thus register/unregister/broadcast processing).
+			// loop (and thus unregister/broadcast processing).
 			if h.redis != nil {
 				env, err := json.Marshal(RemoteBroadcast{Src: h.instanceID, Data: msg})
 				if err != nil {
@@ -375,6 +446,121 @@ func (h *Hub) Run() {
 					}
 				}()
 			}
+		}
+	}
+}
+
+// register and deliverOnAdmit are the two halves of completing an accepted
+// connection, and they are two functions because they have different answers to
+// one question: how soon can each of them run?
+//
+// Both used to be one step, `admit`, and that step handed the client to `Run()`
+// through a buffered channel and continued. A send on a 100-slot (1000 for a
+// distributed hub) buffered channel never waits, so "the hub knows" was a
+// promise with no deadline behind it, and on a machine busy elsewhere the loop
+// was still working through the previous connection while this one's deliveries
+// ran. Two consequences, both observed:
+//
+//   - `TestViewerSessionRelay` failed intermittently, always in `readUntil` and
+//     always after the whole hop budget. The hub's own log said what it had
+//     done, in this order: `viewer_attach for session … not delivered on exe
+//     connect: viewer is attached but the exe is not registered for device
+//     target-key`, then `client remote:target-key registered (remote)`. It
+//     could not find the exe because the exe *was* the connection being
+//     admitted, and that delivery hop came before the registration it depended
+//     on. Nothing retried it, so the session kept streaming legacy JPEGs with
+//     one log line as its only trace, and the test waited for a message that
+//     could no longer arrive (PR #109, run 47239172541, 2026-12-04).
+//   - `TestHubSendToDevice` then failed *fast*: 0.01s in CI, run 47251841802,
+//     and 5 times in 40 runs of the same command here (`go test -covermode=atomic
+//     ./ws/`, the shape the coverage ratchet uses, without `-race`). The dial had
+//     returned and the hub did not know about the connection. That is not the
+//     queue coming back: `websocket.Accept` writes and flushes the 101 response
+//     before this handler is told it succeeded, so the peer is always ahead of
+//     the server by however long the rest of the handler takes. The gap cannot
+//     be closed — the `*websocket.Conn` a `Client` needs does not exist until
+//     `Accept` has returned — so it is now one statement wide (registration is
+//     the first thing done to a connection, instead of coming after the reaper
+//     start and the Redis presence claim, a network round trip), and the test
+//     waits for the fact instead of assuming the two instants coincide. The wait
+//     is what CI needed: with the old ordering and the wait in place the failure
+//     did not reappear either, 0 in 60 runs of the ratchet command either way.
+//     The move stays because in a Redis-backed hub the window used to contain
+//     that round trip, and every frame routed to the device during it was
+//     refused with "device not found".
+//
+// `unregister` deliberately stays a queued hand-off. No delivery waits on the
+// other side of a removal in the same goroutine, and the loop's guard — drop the
+// entry only if this exact client is still the registered one — is what makes a
+// dead connection's late unregister harmless to a newer connection that already
+// took the ID. Making removal synchronous would buy nothing and would race that
+// reconnect.
+func (h *Hub) register(client *Client) {
+	h.mu.Lock()
+	// The client map holds one entry per ID, so a connection that supersedes
+	// another (M7) must take the displaced one off the role gauge here: its own
+	// unregister is ignored while a newer connection holds the ID (see the
+	// guard in `Run`), so a gauge decremented only there would climb by one
+	// every time a unit reconnected.
+	old := h.clients[client.ID]
+	if old != nil && old != client {
+		metrics.AddGauge(metrics.WSConnectionsActive, metrics.Labels{"role": old.Type}, -1)
+	}
+	h.clients[client.ID] = client
+	h.mu.Unlock()
+	metrics.AddGauge(metrics.WSConnectionsActive, metrics.Labels{"role": client.Type}, 1)
+	log.Printf("ws: client %s registered (%s)", client.ID, client.Type)
+
+	if old != nil && old != client {
+		// M7: the displaced connection is closed outside the lock, so its stale
+		// metrics and heartbeats stop feeding the hub instead of waiting for the
+		// next read deadline to kill them.
+		log.Printf("ws: duplicate connection for %s, closing the older one", client.ID)
+		old.Conn.Close(websocket.StatusPolicyViolation, "superseded by newer connection")
+	}
+}
+
+// deliverOnAdmit tells an accepted connection, and whoever it pairs with, what
+// the new connection implies: a viewer attaching makes the exe switch to the
+// framed protocol, an exe arriving for a session that already has a viewer makes
+// it switch the same way, and an exe is told that this server takes frames as
+// binary messages. It runs after `register`, because every question it asks is
+// answered by the client map — including the question about the connection being
+// admitted — and it cannot run any earlier, because it needs the sessions
+// `ServeHTTP` looked up while authenticating.
+func (h *Hub) deliverOnAdmit(client *Client, remoteSession, viewerSession *models.Session) {
+	if viewerSession != nil {
+		// The remote exe streams legacy JPEGs for the browser until a
+		// viewer attaches; then it switches to the framed protocol.
+		if out, err := json.Marshal(Message{Type: "viewer_attach", Payload: map[string]string{"session_id": viewerSession.ID}}); err == nil {
+			// `sendRemoteExe` answers whether the exe is on this instance at
+			// all; the answer used to be thrown away, so "the exe was told to
+			// switch protocols" and "nobody was told anything" were the same
+			// line of output — and the console has no way to tell an operator
+			// that a session will stay on slow frames forever. It is logged,
+			// not counted: this fires when a session cannot work at all, which
+			// is an event to read, not a rate to chart.
+			if !h.sendRemoteExe(client.DeviceKey, out) {
+				log.Printf("ws: viewer_attach for session %s not delivered: no remote exe is connected for device %s", viewerSession.ID, client.DeviceKey)
+			}
+		}
+	}
+	if remoteSession != nil && h.hasViewer(remoteSession.ID) {
+		if out, err := json.Marshal(Message{Type: "viewer_attach", Payload: map[string]string{"session_id": remoteSession.ID}}); err == nil {
+			if !h.sendRemoteExe(client.DeviceKey, out) {
+				log.Printf("ws: viewer_attach for session %s not delivered on exe connect: viewer is attached but the exe is not registered for device %s", remoteSession.ID, client.DeviceKey)
+			}
+		}
+	}
+
+	if remoteSession != nil {
+		// Tell the exe this server accepts binary frame messages; exes
+		// fall back to HTTP frame upload until they hear it, so a newer
+		// exe never streams into an older server that would drop frames.
+		// The drop is counted: a missed announcement is slower frames,
+		// which is otherwise invisible from outside the process.
+		if msg, err := json.Marshal(Message{Type: "binary_frames"}); err == nil {
+			h.trySend(client, metrics.WSSendBinaryFrames, msg)
 		}
 	}
 }
@@ -693,21 +879,13 @@ func (h *Hub) ServeHTTP(c *gin.Context, store *store.Store, jwtAuth *auth.JWTAut
 		client.BinCh = make(chan []byte, 4)
 	}
 
+	// The connection is part of the hub before anything else this handler still
+	// has to do: see `register` for why the position is the point.
+	h.register(client)
+
 	// Ensure the stale-device reaper is running (no-op after the first start)
 	if clientType == "device" {
 		h.startReaper(store)
-	}
-
-	// M7: a duplicate connection for the same identity supersedes the old
-	// one; close the older conn so its stale metrics/heartbeats stop
-	// feeding the hub before the next read deadline kills it.
-	h.mu.RLock()
-	if old, ok := h.clients[clientID]; ok {
-		h.mu.RUnlock()
-		log.Printf("ws: duplicate connection for %s, closing the older one", clientID)
-		old.Conn.Close(websocket.StatusPolicyViolation, "superseded by newer connection")
-	} else {
-		h.mu.RUnlock()
 	}
 
 	// H2: cross-instance presence. The connection claims a per-device key
@@ -745,41 +923,7 @@ func (h *Hub) ServeHTTP(c *gin.Context, store *store.Store, jwtAuth *auth.JWTAut
 		}()
 	}
 
-	h.register <- client
-	if viewerSession != nil {
-		// The remote exe streams legacy JPEGs for the browser until a
-		// viewer attaches; then it switches to the framed protocol.
-		if out, err := json.Marshal(Message{Type: "viewer_attach", Payload: map[string]string{"session_id": viewerSession.ID}}); err == nil {
-			// `sendRemoteExe` answers whether the exe is on this instance at
-			// all; the answer used to be thrown away, so "the exe was told to
-			// switch protocols" and "nobody was told anything" were the same
-			// line of output — and the console has no way to tell an operator
-			// that a session will stay on slow frames forever. It is logged,
-			// not counted: this fires when a session cannot work at all, which
-			// is an event to read, not a rate to chart.
-			if !h.sendRemoteExe(deviceKey, out) {
-				log.Printf("ws: viewer_attach for session %s not delivered: no remote exe is connected for device %s", viewerSession.ID, deviceKey)
-			}
-		}
-	}
-	if remoteSession != nil && h.hasViewer(remoteSession.ID) {
-		if out, err := json.Marshal(Message{Type: "viewer_attach", Payload: map[string]string{"session_id": remoteSession.ID}}); err == nil {
-			if !h.sendRemoteExe(deviceKey, out) {
-				log.Printf("ws: viewer_attach for session %s not delivered on exe connect: viewer is attached but the exe is not registered for device %s", remoteSession.ID, deviceKey)
-			}
-		}
-	}
-
-	if remoteSession != nil {
-		// Tell the exe this server accepts binary frame messages; exes
-		// fall back to HTTP frame upload until they hear it, so a newer
-		// exe never streams into an older server that would drop frames.
-		// The drop is counted: a missed announcement is slower frames,
-		// which is otherwise invisible from outside the process.
-		if msg, err := json.Marshal(Message{Type: "binary_frames"}); err == nil {
-			h.trySend(client, metrics.WSSendBinaryFrames, msg)
-		}
-	}
+	h.deliverOnAdmit(client, remoteSession, viewerSession)
 	defer func() {
 		h.mu.RLock()
 		current := h.clients[clientID] == client
@@ -1116,35 +1260,66 @@ func (h *Hub) clearDevicePresence(deviceKey, connID string) {
 // offline when their last_seen is older than ~3x the agent heartbeat interval.
 func (h *Hub) startReaper(store *store.Store) {
 	h.reaperOnce.Do(func() {
-		go func() {
-			const reaperInterval = 30 * time.Second
-			const staleAfter = 45 * time.Second // ~3x the 15s agent heartbeat
-			ticker := time.NewTicker(reaperInterval)
-			defer ticker.Stop()
-			for range ticker.C {
-				devices, err := store.Devices.ListAll()
-				if err != nil {
-					continue
-				}
-				cutoff := time.Now().Add(-staleAfter)
-				for i := range devices {
-					d := &devices[i]
-					if d.Status == "online" && d.LastSeen.Before(cutoff) {
-						d.Status = "offline"
-						if err := store.Devices.Update(d); err != nil {
-							log.Printf("ws: failed to mark stale device offline: %v", err)
-							continue
-						}
-						log.Printf("ws: device %s marked offline (stale last_seen)", d.ID)
-						events.Publish("device_offline", map[string]interface{}{
-							"device_id": d.ID,
-							"name":      d.Name,
-						})
-					}
-				}
-			}
-		}()
+		const reaperInterval = 30 * time.Second
+		const staleAfter = 45 * time.Second // ~3x the 15s agent heartbeat
+		stop := make(chan struct{})
+		finished := make(chan struct{})
+		h.watchForShutdown(stop)
+		h.watchForExit(finished)
+		go runReaper(store, reaperInterval, staleAfter, stop, finished)
 	})
+}
+
+// runReaper is the reaper loop, kept out of the hub so a test can run it on its
+// own clock and watch it leave. It is joinable — see `Close` for what that
+// commits this loop to.
+func runReaper(store *store.Store, interval, staleAfter time.Duration, stop, finished chan struct{}) {
+	// Last act, after the last query: `Close` waits on this, so a caller that
+	// owns `store` learns here that it is safe to close it.
+	defer close(finished)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			markStaleDevices(store, staleAfter)
+		}
+	}
+}
+
+// markStaleDevices sweeps once: anything still marked online whose heartbeat went
+// quiet longer than `staleAfter` is brought offline and announced, because a unit
+// that stopped reporting is a unit an operator believes is watching something it
+// is not.
+//
+// A stop signal exists because this loop writes. A copy of it that outlived its
+// hub flipped a *later* fixture's devices offline and published `device_offline`
+// into a later fixture's webhooks — and queried stores that had already been
+// closed, which is the `sql: database is closed` line `server/api` was logging
+// once per tick for the rest of the binary's life (see `Close`).
+func markStaleDevices(store *store.Store, staleAfter time.Duration) {
+	devices, err := store.Devices.ListAll()
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-staleAfter)
+	for i := range devices {
+		d := &devices[i]
+		if d.Status == "online" && d.LastSeen.Before(cutoff) {
+			d.Status = "offline"
+			if err := store.Devices.Update(d); err != nil {
+				log.Printf("ws: failed to mark stale device offline: %v", err)
+				continue
+			}
+			log.Printf("ws: device %s marked offline (stale last_seen)", d.ID)
+			events.Publish("device_offline", map[string]interface{}{
+				"device_id": d.ID,
+				"name":      d.Name,
+			})
+		}
+	}
 }
 
 func (h *Hub) handleDeviceMessage(client *Client, msg Message, store *store.Store, deviceKey string) {

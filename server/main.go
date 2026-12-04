@@ -207,5 +207,12 @@ func main() {
 		log.Printf("Server forced to shutdown: %v", err)
 	}
 
+	// Stop the hub's background loops last, while the store is still open: the
+	// SQLite handle closes when `main` returns (the deferred close above), and the
+	// reaper answers a closed handle by querying it again on its next tick.
+	// `Close` waits for that loop, so this call is the edge that makes "the store
+	// outlives every query" true instead of probable. See `ws.Hub.Close`.
+	hub.Close()
+
 	log.Println("OurWay server exited")
 }

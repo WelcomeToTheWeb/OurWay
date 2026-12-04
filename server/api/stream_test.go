@@ -56,6 +56,9 @@ func newTestServerWithHub(t *testing.T) (*httptest.Server, *store.Store, *ws.Hub
 			sqlDB.Close()
 		}
 	})
+	// Runs before the cleanup above (last-in-first-out): the hub's background
+	// loops stop while this fixture's store is still open. See `ws.Hub.Close`.
+	t.Cleanup(hub.Close)
 
 	return ts, st, hub
 }

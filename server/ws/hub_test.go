@@ -76,6 +76,13 @@ func setupHubTest(t *testing.T) (*httptest.Server, *store.Store, *Hub) {
 			sqlDB.Close()
 		}
 	})
+	// Registered after the cleanup above, so it runs before it (cleanups are
+	// last-in-first-out): the hub's loops stop before this test's SQLite file is
+	// closed and its directory removed. A fixture that serves a WebSocket
+	// connection starts the stale-device reaper, and a reaper left running keeps
+	// querying a closed database (`sql: database is closed`, once per tick) and
+	// marks other fixtures' devices offline on its way out. See `Close`.
+	t.Cleanup(hub.Close)
 	return ts, st, hub
 }
 
@@ -114,6 +121,41 @@ func dialAgent(t *testing.T, tsURL, key string) *websocket.Conn {
 		conn.Close(websocket.StatusNormalClosure, "test done")
 	})
 	return conn
+}
+
+// waitRegistered waits until the hub has filed a connection whose handshake the
+// test has already completed.
+//
+// The dial returning is not that moment, and never was: `websocket.Accept`
+// writes and flushes the 101 response before the handler is told it succeeded,
+// so the client is always ahead of the server by however long the rest of the
+// handler takes. What the fix to that flake changed is the size of the gap
+// (registration is now the first thing done to a connection, instead of coming
+// after the reaper start and a Redis round trip), not the fact that there is
+// one. `TestHubSendToDevice` asserted the server-side fact the instant its dial
+// returned and failed in CI at 0.01s (run 47251841802); waiting for the fact,
+// with a budget that fails loudly when the fact never becomes true, is the
+// honest assertion. The budget is wide by the measurement — the wait has never
+// been seen to cost more than a few milliseconds — so a run that spends all of
+// it means the handler is wedged, which deserves its own failure.
+func waitRegistered(t *testing.T, hub *Hub, id string) {
+	t.Helper()
+	const budget = 2 * time.Second
+	deadline := time.Now().Add(budget)
+	for !hubHas(hub, id) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the hub had not registered %s within %s of its handshake completing", id, budget)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// hubHas reports whether the hub can currently route to an identity. The tests
+// ask it the way `SendToDevice` does, by the ID the connection claimed.
+func hubHas(hub *Hub, id string) bool {
+	hub.mu.RLock()
+	defer hub.mu.RUnlock()
+	return hub.clients[id] != nil
 }
 
 // wsSend writes a Message envelope as JSON.
@@ -382,15 +424,9 @@ func TestHubSendToDevice(t *testing.T) {
 	_ = ts
 	conn := dialAgent(t, ts.URL, dev.DeviceKey)
 
-	// The register channel is processed asynchronously by hub.Run(); the
-	// dial returning does not mean the hub has registered the client yet.
-	// Poll instead of asserting immediately (this was a flaky race).
-	deadline := time.Now().Add(hopBudget)
-	for !hub.IsDeviceConnected(dev.DeviceKey) {
-		if time.Now().After(deadline) {
-			t.Fatal("expected device to be considered connected after dialing")
-		}
-		time.Sleep(10 * time.Millisecond)
+	waitRegistered(t, hub, "device:target-key")
+	if !hub.IsDeviceConnected(dev.DeviceKey) {
+		t.Fatal("the hub registered the connection and still reports the device offline")
 	}
 	if err := hub.SendToDevice(dev.DeviceKey, "ping", nil); err != nil {
 		t.Fatalf("SendToDevice failed: %v", err)
@@ -522,5 +558,103 @@ func TestHubStoresAgentCapabilities(t *testing.T) {
 	}
 	if untouched.InputCapability != "unknown" || untouched.CaptureState != "unknown" {
 		t.Errorf("a non-reporting agent changed the record: %q / %q", untouched.InputCapability, untouched.CaptureState)
+	}
+}
+
+// TestHubCloseSignalsAndWaitsItsLoops pins the shutdown contract every background
+// loop of the hub has: `Close` tells it to leave, and — for a loop that promised
+// it can leave — waits for it to be gone. It uses a loop of the test's own rather
+// than a real one, because the contract is about the handshake between `Close` and
+// a loop, and a test can only hold one side of that still while it checks the
+// other. See `Hub.Close` for what a process gets out of the waiting part.
+func TestHubCloseSignalsAndWaitsItsLoops(t *testing.T) {
+	hub := NewHub("", "")
+
+	toldToStop := make(chan struct{})
+	hub.watchForShutdown(toldToStop)
+	leftHub := make(chan struct{})
+	hub.watchForExit(leftHub)
+
+	go func() {
+		<-toldToStop
+		// A joinable loop closes its exit signal as its last act, after its last
+		// use of anything it does not own. That ordering is the whole promise.
+		close(leftHub)
+	}()
+
+	returned := make(chan struct{})
+	go func() {
+		hub.Close()
+		close(returned)
+	}()
+
+	select {
+	case <-returned:
+	case <-time.After(hopBudget):
+		t.Fatal("Close never returned: it is waiting on a loop it never signalled")
+	}
+	select {
+	case <-toldToStop:
+	default:
+		t.Error("Close returned without telling the hub's loops to stop")
+	}
+	select {
+	case <-leftHub:
+	default:
+		t.Error("Close returned while a joinable loop was still running — nothing was waiting for it")
+	}
+
+	// `main.go` and every fixture cleanup call this exactly once, but a second
+	// call must be a no-op rather than a panic on a closed channel.
+	hub.Close()
+}
+
+// TestHubCloseStopsTheReaperItStarted is the same contract on the loop that
+// actually motivated it, the one `ServeHTTP` starts on the first device
+// connection: the stale-device reaper.
+//
+// What a reaper that outlives its hub was observed doing — in every
+// `server/api` test binary that had served one WebSocket connection, and, until
+// `main` called `Close`, in the process too — is query the store on its next tick:
+// forever, at a store its fixture had already closed, printing `sql: database is
+// closed` each time, while flipping the devices of whichever fixture was running
+// offline, and reporting their agents gone to whichever webhooks publisher was
+// installed. `ws: device … marked offline (stale last_seen)` from an unrelated
+// test is the same defect.
+//
+// The reaper runs on a 30 s ticker, so "it is gone" cannot be shown by waiting for
+// the absence of a tick without making the test wait for one. Its exit signal is
+// what `Close` waits on, so it is what this asserts: the reaper joined the hub's
+// shutdown, and it had left before `Close` returned — which is the property the
+// fixture cleanups and `main` rely on when they close the store next.
+func TestHubCloseStopsTheReaperItStarted(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open in-memory SQLite: %v", err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		sqlDB.SetMaxOpenConns(1)
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	st, err := store.NewWithDB(db)
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+
+	hub := NewHub("", "")
+	hub.startReaper(st)
+
+	hub.mu.Lock()
+	joined := append([]chan struct{}(nil), hub.waitSignals...)
+	hub.mu.Unlock()
+	if len(joined) != 1 {
+		t.Fatalf("the reaper registered %d joinable loops, want 1: waiting is what keeps a query off a store the process closed", len(joined))
+	}
+
+	hub.Close()
+	select {
+	case <-joined[0]:
+	default:
+		t.Fatal("Close returned while the reaper had not left — the store it queries can be closed under its next tick")
 	}
 }
