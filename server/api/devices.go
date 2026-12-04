@@ -289,11 +289,18 @@ func (h *DeviceHandler) ReportMetrics(c *gin.Context) {
 		return
 	}
 
-	var metrics models.Metrics
-	if err := c.ShouldBindJSON(&metrics); err != nil {
+	// Deliberately not named `metrics`. That name is the package this handler
+	// counts with, and having both in one function is exactly how
+	// `ingest.metrics.http` sat declared-and-unmoved for a whole release: the
+	// increment could not be written while the payload shadowed the package.
+	var report models.Metrics
+	if err := c.ShouldBindJSON(&report); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	// Counted at the boundary, the way the WebSocket path counts its side of the
+	// same ingest (`ingest.metrics.ws`): a POST that arrived and parsed.
+	metrics.Inc(metrics.IngestMetricsHTTP)
 
 	// Update last seen
 	if err := h.store.Devices.UpdateLastSeen(device.ID); err != nil {
@@ -306,17 +313,17 @@ func (h *DeviceHandler) ReportMetrics(c *gin.Context) {
 		hist := &models.MetricHistory{
 			DeviceID:  device.ID,
 			Timestamp: time.Now(),
-			CPU:       metrics.CPU,
-			RAM:       metrics.RAM,
-			RAMUsed:   metrics.RAMUsed,
-			RAMTotal:  metrics.RAMTotal,
-			DiskUsage: metrics.DiskUsage,
-			DiskUsed:  metrics.DiskUsed,
-			DiskTotal: metrics.DiskTotal,
-			NetIn:     metrics.NetIn,
-			NetOut:    metrics.NetOut,
-			Uptime:    metrics.Uptime,
-			Processes: metrics.Processes,
+			CPU:       report.CPU,
+			RAM:       report.RAM,
+			RAMUsed:   report.RAMUsed,
+			RAMTotal:  report.RAMTotal,
+			DiskUsage: report.DiskUsage,
+			DiskUsed:  report.DiskUsed,
+			DiskTotal: report.DiskTotal,
+			NetIn:     report.NetIn,
+			NetOut:    report.NetOut,
+			Uptime:    report.Uptime,
+			Processes: report.Processes,
 		}
 		// Fire-and-forget metric storage
 		go func() {
@@ -327,13 +334,13 @@ func (h *DeviceHandler) ReportMetrics(c *gin.Context) {
 	}
 
 	// Evaluate alerts
-	h.alerts.Evaluate(metrics, device.ID, device.Name)
+	h.alerts.Evaluate(report, device.ID, device.Name)
 
 	// Broadcast metrics to users
 	h.hub.BroadcastMessage("metrics", map[string]interface{}{
 		"device_id": device.ID,
 		"device":    device.Name,
-		"metrics":   metrics,
+		"metrics":   report,
 	})
 
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})

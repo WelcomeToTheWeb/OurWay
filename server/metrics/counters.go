@@ -98,18 +98,16 @@ const (
 	// Split per transport because an agent heartbeating over HTTP and one
 	// streaming over the WebSocket fail in different ways.
 	//
-	// `IngestMetricsHTTP` is the one name in this block that **nothing moves
-	// yet**: `DeviceHandler.ReportMetrics` binds its payload into a local named
-	// `metrics`, which shadows this package for the rest of that function, so
-	// the increment does not go in on a rename done blind. It is left declared
-	// and marked, not quietly emitted from the wrong place and not silently
-	// dropped. A counter that is read but never written would be the exact
-	// dishonesty this whole change exists to remove.
+	// All four are moved. `ingest.metrics.http` is the late one: it was declared
+	// with the others and could not be emitted, because `ReportMetrics` bound its
+	// payload into a local named `metrics`, which shadowed this package for the
+	// rest of that function. The local is now `report` and the increment lives at
+	// `server/api/devices.go`; `api/handlers_test.go` asserts the counter moves,
+	// so the name cannot silently go unmeasured again.
 	IngestHeartbeatWS   = "ingest.heartbeat.ws"
 	IngestHeartbeatHTTP = "ingest.heartbeat.http"
 	IngestMetricsWS     = "ingest.metrics.ws"
-	// IngestMetricsHTTP — DECLARED, NOT EMITTED (see the note above).
-	IngestMetricsHTTP = "ingest.metrics.http"
+	IngestMetricsHTTP   = "ingest.metrics.http"
 
 	// AlertEvalLatency is the histogram the release gate needs: 2.5-8 has to
 	// show the alert engine's p95 under the read deadline that produced M5.

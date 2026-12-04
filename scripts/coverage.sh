@@ -19,6 +19,15 @@
 # gate runs without it — and skipping a package that way lowers the measured
 # number, so an agent figure below baseline in a container is expected, not a
 # finding.
+#
+# Record on the machine the gate runs on, or record CI's number: a dev box can
+# read higher than the runner for reasons that are not the change under test. Two
+# measured cases, both worth 0.1 point. `--record` here said agent 39.00 while CI
+# read 38.90, because TestInputCapabilityReportsMissingTooling skips where xdotool
+# is absent, and ubuntu-latest has no xdotool; skipping just that test here
+# reproduces 38.90 exactly. And a server figure can be a memory of a different
+# machine — see `-count=1` below. A floor above what the gate measures is not a
+# floor, it is a red check on someone else's pull request.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
@@ -73,7 +82,21 @@ measure() { # $1 = module directory
     fi
   }
   log="$TMP/$(basename "$dir").log"
-  if ! run_go test -coverprofile="$profile" ${extra[@]+"${extra[@]}"} ./... >"$log" 2>&1; then
+  # `-count=1` is load-bearing, not hygiene. Without it `go test` replays cached
+  # results, and a replayed result carries the coverage profile of the run that
+  # was cached — including external services that test probed at the time. It
+  # cost a release to learn this: a `--record` on this branch read server 56.5 %,
+  # CI read 56.40 %, and the 0.1 point was `server/cache/redis.go` alone —
+  # `redis_test.go` skips when nothing answers on :6379, and the profile in the
+  # cache had been measured while a local Redis was still up. Neither the sources
+  # nor the flags had changed since, so the cache looked valid and reported a
+  # machine that no longer exists. The number a ratchet compares against has to
+  # come from a run, not from a memory. `CONTRIBUTING.md` asks for `--record` in
+  # the commit that earns it, i.e. on a dev box, which is exactly where a stale
+  # profile survives. CI already measures fresh — its coverage step follows a
+  # `-race` run, a different cache key — so this costs the gate nothing and costs
+  # a dev box one cold run.
+  if ! run_go test -count=1 -coverprofile="$profile" ${extra[@]+"${extra[@]}"} ./... >"$log" 2>&1; then
     echo "coverage: tests failed in $dir — fix the tests before measuring coverage" >&2
     # `go test` writes a failing package's summary at the end of that package's
     # own output, and a chatty package writes hundreds of lines of its own log
