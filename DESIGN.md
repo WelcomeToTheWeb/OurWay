@@ -159,6 +159,24 @@ reach a column a box could have scrolled.
   is the whole mechanism, and it makes the ladder load-bearing in two directions: from `md` to `lg` the
   box holds exactly the clock and the link, with nothing left over and nothing that can absorb a
   squeeze, which is precisely why nothing else is on the bar there.
+- **Anything sized by its own content is bounded, wherever it sits.** The squeeze order is a promise
+  about *where* a deficit lands, so it is only true if the instruments that refuse to shrink have a
+  width that does not depend on data. Two did in practice, and both failures were silent, because the
+  data that broke them was legitimate. Identity is outside the box and `shrink-0`, and a username is
+  not ours to size: a JIT-provisioned SSO account is named after the asserted e-mail's local part, or
+  after the raw OIDC subject when no e-mail is asserted (`uniqueUsername` in `server/sso/oauth.go`),
+  and subjects are opaque 32-64 character strings. A 27-character one cost the box 140px at 1280 and
+  the scope chip its whole legible prefix — the 20px pill with one visible character, reached without
+  anything being truncated at all. Identity is now `max-w-[14ch]` (`24ch` at `2xl`), cut with an
+  ellipsis and the full name in the `title`, which is §8's first sentence rather than an exception to
+  "identity is never cut": *yields last* is about order, and the avatar's initials plus the spoken
+  name keep the answer either way. The second case was off the bar entirely: a `w-auto` select is as
+  wide as its longest option, and the audit client filter's options are tenant names, so an operator
+  on a phone with a long tenant name got a page that panned 41px sideways to reach the date field —
+  the panning defect, through a form control. `.input` and `.select` carry `max-width: 100%` and those
+  two selects carry `min-w-0`, because a flex item's default floor is its min-content, which for a
+  select is exactly the tenant name that must not win.
+
 - **The rate-limit warning is the one instrument with no breakpoint.** The *figure* — the per-user
   budget — waits for `xl` like the other rates, because it is a number and the bar can do without a
   number. The *warning* replaces that figure when the server starts refusing us, and it is never shed

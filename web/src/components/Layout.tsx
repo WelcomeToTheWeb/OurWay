@@ -362,7 +362,29 @@ export function Layout() {
                 </span>
                 <span className="sr-only sm:hidden">{user.username}</span>
                 <span className="hidden flex-col items-end leading-tight sm:flex">
-                  <span className="text-[13px] font-semibold text-text-primary">{user.username}</span>
+                  {/* Bounded, and announced when it is cut. "Identity yields
+                      last and is never cut" is about order, not about width: an
+                      instrument outside the shrinkable box that no cap bounds
+                      steals from the one instrument whose job is to absorb, and
+                      it does it silently. The usernames here are not ours to
+                      size — a JIT-provisioned SSO account is named after the
+                      asserted e-mail's local part, or after the raw OIDC subject
+                      when no e-mail is asserted (`server/sso/oauth.go`,
+                      `uniqueUsername`), which is an opaque 32-64 character
+                      string. Measured: that cost the box 140px at 1280 and the
+                      scope chip its whole legible prefix — DESIGN.md §8's
+                      original defect, the pill with one visible character,
+                      reached by a route nobody had to truncate anything on. §8's
+                      first sentence is the permission: a cut value with an
+                      ellipsis and the full text in the `title` is announced.
+                      The avatar's initials and the full value in the `title` and
+                      to assistive tech are why cutting here is not losing. */}
+                  <span
+                    className="max-w-[14ch] truncate text-[13px] font-semibold text-text-primary 2xl:max-w-[24ch]"
+                    title={user.username}
+                  >
+                    {user.username}
+                  </span>
                   <span className="cap-sm cap shrink-0 whitespace-nowrap text-text-muted">{(roles ?? ['viewer'])[0]}</span>
                 </span>
               </span>
