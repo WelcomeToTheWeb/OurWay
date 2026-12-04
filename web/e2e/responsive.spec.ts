@@ -309,10 +309,15 @@ test.describe('the shift bar as a tenant, which is the only state where it runs 
       await expect(chip).toBeVisible();
       const box = await chip.boundingBox();
       expect(box, `the scope chip at ${width}px`).not.toBeNull();
-      // Measured at ~90px for this fixture name at 1280. The floor exists to go
-      // red if the absorber ever starves the chip into the empty pill that
-      // started this branch: truncated-but-empty still passes the clip audit
-      // above, because an empty pill announces itself perfectly.
+      // Measured 102px for this fixture name at 1280 and 70px for the same name
+      // with a run tag, the length `scripts/e2e-stack.sh test` and CI both seed
+      // (`.github/workflows/e2e.yml`). The floor exists to go red if the
+      // absorber ever starves the chip into the empty pill that started this
+      // branch: truncated-but-empty still passes the clip audit above, because an
+      // empty pill announces itself perfectly. It went red at 20px for a real
+      // reason — the identity block outside the shrinkable box was unbounded, and
+      // a 27-character SSO username (an OIDC subject, `uniqueUsername` in
+      // `server/sso/oauth.go`) took 140px off the box. See DESIGN.md §8.
       expect(box!.width, `the tenant name is legible at ${width}px`).toBeGreaterThanOrEqual(40);
     }
   });

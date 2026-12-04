@@ -113,7 +113,10 @@ at `:9099`, and serves the built bundle at `:3100` with the proxy pointed at it.
 `scripts/e2e-stack.sh test` does that **and** runs the suite with the URLs, the
 enrollment secret and a fresh `OURWAY_E2E_RUN_ID` exported — one command, the shape
 CI runs (`REDIS_ENABLED=true scripts/e2e-stack.sh test`), and the shape the device
-cache is exercised in. `test` recreates the database on purpose: see the run-id
+cache is exercised in. CI seeds the tag itself (`github.run_id`), so a local `test`
+run measures the fixture names CI measures — the names are load-bearing there, not
+incidental; see the run-id note in `docs/development.md`.
+`test` recreates the database on purpose: see the run-id
 note in `docs/development.md`, because the suite's seed is create-if-missing.
 Then, by hand:
 

@@ -148,6 +148,16 @@ jobs:
           OURWAY_E2E_BASE_URL: http://localhost:3000
           OURWAY_E2E_API_URL: http://localhost:9090
           OURWAY_E2E_ENROLLMENT_SECRET: ${{ github.run_id }}-${{ github.run_number }}-e2e-enrollment
+          # Seed the suite's fixture names with a run tag, the shape
+          # `scripts/e2e-stack.sh test` seeds locally. It is not needed here for
+          # isolation — every job gets a fresh database — it is here because the
+          # tag makes the fixture names ~14 characters longer, and the names are
+          # what the shift bar measures. Without it CI only ever proved the short
+          # names and ran out of that evidence twice: an unbounded identity block
+          # starved the scope chip into an empty pill, and a `w-auto` select sized
+          # by a tenant name panned the audit page 41px sideways at 390px. Both
+          # were invisible at CI's fixture lengths. See DESIGN.md §8.
+          OURWAY_E2E_RUN_ID: ${{ github.run_id }}
         run: npm run test:e2e --prefix web -- --reporter=list
 
       - name: Upload report and traces
