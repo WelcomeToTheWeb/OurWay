@@ -130,6 +130,11 @@ func (f *recordingFixture) install(t *testing.T) {
 	router.GET("/ws", func(c *gin.Context) { hub.ServeHTTP(c, f.st, jwtAuth) })
 	ts := httptest.NewServer(router)
 	t.Cleanup(ts.Close)
+	// Registered after it, so the hub's loops stop before the fixture's server and
+	// store are torn down: a device connection to this server starts the hub's
+	// stale-device reaper, and `restart` means one fixture can own several hubs.
+	// See `ws.Hub.Close`.
+	t.Cleanup(hub.Close)
 
 	f.baseURL, f.hub = ts.URL, hub
 	f.server = ts

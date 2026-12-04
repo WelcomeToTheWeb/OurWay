@@ -150,7 +150,15 @@ type Hub struct {
 	mu         sync.RWMutex
 	redis      *RedisPubSub // Optional Redis pub/sub for distributed broadcasting
 	reaperOnce sync.Once
-	Alerts     *alerts.Engine // Optional alert engine, evaluated on the WS metrics path
+
+	// The hub's background loops, and their shutdown. `stopSignals` are closed
+	// by Close to ask every loop to leave; `waitSignals` are closed by a loop
+	// once it has returned, and only for loops whose whole reason to exist is
+	// inside this hub — see Close for why that distinction is what decides it.
+	stopsOnce   sync.Once
+	stopSignals []chan struct{}
+	waitSignals []chan struct{}
+	Alerts      *alerts.Engine // Optional alert engine, evaluated on the WS metrics path
 
 	// instanceID uniquely identifies this server instance so Redis
 	// broadcasts can suppress their own loopback (M8).
@@ -228,22 +236,99 @@ func NewDistributedHub(redis *RedisPubSub, webURL, wsOrigins string) *Hub {
 	return h
 }
 
+// watchForShutdown records a background loop's stop channel, so that Close can
+// reach it however many loops the hub grows. Loops are started at construction,
+// but registration takes the hub lock anyway: a loop added after that would
+// otherwise be an unsynchronised append racing Close's read.
+func (h *Hub) watchForShutdown(stop chan struct{}) {
+	h.mu.Lock()
+	h.stopSignals = append(h.stopSignals, stop)
+	h.mu.Unlock()
+}
+
+// watchForExit records a loop's finished signal, which the loop itself closes as
+// its last act. Only a loop joins Close when everything it touches belongs to
+// the hub: Close must not come to depend on work it cannot unblock.
+func (h *Hub) watchForExit(finished chan struct{}) {
+	h.mu.Lock()
+	h.waitSignals = append(h.waitSignals, finished)
+	h.mu.Unlock()
+}
+
+// Close asks the hub's background loops to stop, and waits for the ones whose
+// work it owns outright.
+//
+// The waiting is the part that matters, and it is why this method exists at all.
+// Every loop reads through a store the hub does not own, and the process that
+// made the hub is allowed to close that store first: `main.go` closes its
+// database after the signal handlers return, and a test fixture's `t.Cleanup`
+// closes its SQLite file the moment the test body ends. Without a happens-before
+// edge between the two, a loop that was mid-query when the store went away keeps
+// querying. That is not hypothetical: the stale-device reaper ran `SELECT * FROM
+// devices` on a timer against stores that no longer existed, and the shutdown
+// response it got — `sql: database is closed`, once per tick, for as long as the
+// process lived — filled the log of every `server/api` test binary that had ever
+// served a WebSocket connection, while also marking those fixtures' devices
+// offline and taking their alert evaluations with it.
+//
+// The rule for a loop, then: select on `stop`, and if Close is to wait for it,
+// close its finished signal only after its last use of anything outside the hub
+// (see `runReaper`, whose `defer close(finished)` runs after the last query).
+//
+// `Run()` is deliberately not signalled. It owns the client map, and its clients
+// are told to leave by the process exiting or by connection deadlines; a hub
+// loop that stopped on demand would turn every in-flight `h.unregister` send on
+// `ServeHTTP`'s teardown path into a blocked send with a dead reader at the other
+// end, i.e. a shutdown that hangs on the socket it is trying to close. Adding
+// `Run()` to this list means giving that teardown somewhere to go first.
+//
+// `startAlertWorker` is signalled but not waited for: it calls
+// `alerts.Engine.Evaluate`, which can block on the *engine's* own queue after
+// that engine has been shut down, and `Close` must not hand over its deadline to
+// a component it does not own. A worker left behind at shutdown is bounded by the
+// process, and saying so here is the alternative to an unbounded wait.
+func (h *Hub) Close() {
+	h.stopsOnce.Do(func() {
+		h.mu.Lock()
+		stops, waits := h.stopSignals, h.waitSignals
+		h.stopSignals, h.waitSignals = nil, nil
+		h.mu.Unlock()
+
+		for _, stop := range stops {
+			close(stop)
+		}
+		for _, finished := range waits {
+			<-finished
+		}
+	})
+}
+
 // startAlertWorker runs the single consumer of h.alertEval. Alert
 // evaluation does its own DB writes; keeping it off the connection read
 // path means a slow database can't stall heartbeats (M5).
 func (h *Hub) startAlertWorker() {
+	stop := make(chan struct{})
+	h.watchForShutdown(stop)
 	go func() {
-		for job := range h.alertEval {
-			if h.Alerts == nil {
-				continue
+		for {
+			select {
+			case <-stop:
+				// A queued evaluation is dropped on purpose: it is asking about
+				// a device in a process that is on its way out, and the alert
+				// engine it would have written to is shutting down too.
+				return
+			case job := <-h.alertEval:
+				if h.Alerts == nil {
+					continue
+				}
+				// The latency the release gate reads (2.5-8: the alert
+				// engine's p95 must stay under the read deadline that produced
+				// M5) is measured here, on the worker's own clock, so a queue
+				// wait never shows up as a slow evaluation.
+				start := time.Now()
+				h.Alerts.Evaluate(job.metrics, job.deviceID, job.deviceName)
+				metrics.ObserveAlertEval(time.Since(start))
 			}
-			// The latency the release gate reads (2.5-8: the alert
-			// engine's p95 must stay under the read deadline that produced
-			// M5) is measured here, on the worker's own clock, so a queue
-			// wait never shows up as a slow evaluation.
-			start := time.Now()
-			h.Alerts.Evaluate(job.metrics, job.deviceID, job.deviceName)
-			metrics.ObserveAlertEval(time.Since(start))
 		}
 	}()
 }
@@ -1152,35 +1237,66 @@ func (h *Hub) clearDevicePresence(deviceKey, connID string) {
 // offline when their last_seen is older than ~3x the agent heartbeat interval.
 func (h *Hub) startReaper(store *store.Store) {
 	h.reaperOnce.Do(func() {
-		go func() {
-			const reaperInterval = 30 * time.Second
-			const staleAfter = 45 * time.Second // ~3x the 15s agent heartbeat
-			ticker := time.NewTicker(reaperInterval)
-			defer ticker.Stop()
-			for range ticker.C {
-				devices, err := store.Devices.ListAll()
-				if err != nil {
-					continue
-				}
-				cutoff := time.Now().Add(-staleAfter)
-				for i := range devices {
-					d := &devices[i]
-					if d.Status == "online" && d.LastSeen.Before(cutoff) {
-						d.Status = "offline"
-						if err := store.Devices.Update(d); err != nil {
-							log.Printf("ws: failed to mark stale device offline: %v", err)
-							continue
-						}
-						log.Printf("ws: device %s marked offline (stale last_seen)", d.ID)
-						events.Publish("device_offline", map[string]interface{}{
-							"device_id": d.ID,
-							"name":      d.Name,
-						})
-					}
-				}
-			}
-		}()
+		const reaperInterval = 30 * time.Second
+		const staleAfter = 45 * time.Second // ~3x the 15s agent heartbeat
+		stop := make(chan struct{})
+		finished := make(chan struct{})
+		h.watchForShutdown(stop)
+		h.watchForExit(finished)
+		go runReaper(store, reaperInterval, staleAfter, stop, finished)
 	})
+}
+
+// runReaper is the reaper loop, kept out of the hub so a test can run it on its
+// own clock and watch it leave. It is joinable — see `Close` for what that
+// commits this loop to.
+func runReaper(store *store.Store, interval, staleAfter time.Duration, stop, finished chan struct{}) {
+	// Last act, after the last query: `Close` waits on this, so a caller that
+	// owns `store` learns here that it is safe to close it.
+	defer close(finished)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			markStaleDevices(store, staleAfter)
+		}
+	}
+}
+
+// markStaleDevices sweeps once: anything still marked online whose heartbeat went
+// quiet longer than `staleAfter` is brought offline and announced, because a unit
+// that stopped reporting is a unit an operator believes is watching something it
+// is not.
+//
+// A stop signal exists because this loop writes. A copy of it that outlived its
+// hub flipped a *later* fixture's devices offline and published `device_offline`
+// into a later fixture's webhooks — and queried stores that had already been
+// closed, which is the `sql: database is closed` line `server/api` was logging
+// once per tick for the rest of the binary's life (see `Close`).
+func markStaleDevices(store *store.Store, staleAfter time.Duration) {
+	devices, err := store.Devices.ListAll()
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-staleAfter)
+	for i := range devices {
+		d := &devices[i]
+		if d.Status == "online" && d.LastSeen.Before(cutoff) {
+			d.Status = "offline"
+			if err := store.Devices.Update(d); err != nil {
+				log.Printf("ws: failed to mark stale device offline: %v", err)
+				continue
+			}
+			log.Printf("ws: device %s marked offline (stale last_seen)", d.ID)
+			events.Publish("device_offline", map[string]interface{}{
+				"device_id": d.ID,
+				"name":      d.Name,
+			})
+		}
+	}
 }
 
 func (h *Hub) handleDeviceMessage(client *Client, msg Message, store *store.Store, deviceKey string) {

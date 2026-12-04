@@ -60,6 +60,13 @@ func newTestServer(t *testing.T) (*httptest.Server, *store.Store, *auth.JWTAuth)
 			sqlDB.Close()
 		}
 	})
+	// Registered after the cleanup above, so it runs first: the hub's background
+	// loops stop before this fixture's SQLite store is closed. `SetupRouter` wires
+	// the WS endpoint this package's tests reach, and the first device connection
+	// starts the hub's stale-device reaper — a goroutine that queries the store on
+	// a timer and would otherwise outlive the fixture, logging `sql: database is
+	// closed` on every tick. See `ws.Hub.Close`.
+	t.Cleanup(hub.Close)
 
 	return ts, st, jwtAuth
 }
