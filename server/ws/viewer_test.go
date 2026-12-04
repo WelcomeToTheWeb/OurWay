@@ -3,6 +3,7 @@ package ws
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -91,6 +92,15 @@ func TestViewerSessionRelay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("remote dial: %v", err)
 	}
+	// Wait for the exe's accept to finish before the viewer joins. The test dials
+	// the exe first, but "dialed first" only means "requested first": the hub's
+	// accept for each role runs on its own goroutine and resolves the connection's
+	// identity from the database before it is done, so letting both in at once made
+	// which of the two connections the other could see a matter of scheduling.
+	// Nothing here is about the order of connects — that symmetry is
+	// `TestAdmitDeliversViewerAttachWhateverConnectsFirst` — so the handshake is
+	// sequenced out, and `binary_frames` is the exe's own signal that it is over.
+	readUntil(t, remote, hopBudget, func(m Message) bool { return m.Type == "binary_frames" })
 	viewer, err := dialRole(t, ts.URL, viewerTok, "viewer")
 	if err != nil {
 		t.Fatalf("viewer dial: %v", err)
@@ -114,7 +124,14 @@ func TestViewerSessionRelay(t *testing.T) {
 	// Viewer -> exe: allowed types only, order preserved.
 	wsSend(t, viewer, "command", map[string]string{"cmd": "format c:"})
 	wsSend(t, viewer, "clipboard", map[string]string{"text": "hello"})
-	m := readUntil(t, remote, hopBudget, func(m Message) bool { return m.Type != "ping" && m.Type != "viewer_attach" })
+	// `viewer_attach` and `binary_frames` are the hub's own connect-time
+	// announcements for this session, never a relay of something the viewer sent,
+	// so they are not what "disallowed types are not relayed" is about. Skipping
+	// them and only them keeps the assertion about what the viewer's messages turn
+	// into.
+	m := readUntil(t, remote, hopBudget, func(m Message) bool {
+		return m.Type != "ping" && m.Type != "viewer_attach" && m.Type != "binary_frames"
+	})
 	if m.Type != "clipboard" {
 		t.Errorf("exe got %q first; disallowed type must not be relayed", m.Type)
 	}
@@ -145,6 +162,109 @@ func TestViewerSessionRelay(t *testing.T) {
 	readUntil(t, agent, hopBudget, func(m Message) bool { return m.Type == "session_end" })
 	if got, err := st.Sessions.GetByID(sess.ID); err != nil || got.Status != "ended" {
 		t.Errorf("session status after viewer left = %v (err %v), want ended", got, err)
+	}
+}
+
+// TestAdmitDeliversViewerAttachWhateverConnectsFirst is the deterministic,
+// unit-level form of the relay above, and the guard for the failure that made
+// this package the suite's one long-standing intermittent test.
+//
+// The CI failure it pins (PR #109, run 47239172541) read
+//
+//	viewer_test.go:100: no matching message after 1m0s, having received 3
+//	message(s): binary_frames viewer_detach session_end . Still connected when
+//	the budget ran out
+//
+// and the hub's own log four lines earlier said why, in that order:
+//
+//	ws: viewer_attach for session 11111111-… not delivered on exe connect:
+//	    viewer is attached but the exe is not registered for device target-key
+//	ws: client remote:target-key registered (remote)
+//
+// The hub refused to tell an exe about its own session's viewer because it could
+// not find that exe in the client map — **the exe whose connection it was in the
+// middle of accepting** — and introduced it one line later.
+// `TestViewerSessionRelay` then sat in `readUntil` for the whole of `hopBudget`.
+// The diagnostics in `readUntil` were written to describe exactly that stall,
+// and the message list they print is what finally identified it: three messages
+// and a socket still open is not a peer that hung up, it is a message the hub
+// never queued.
+//
+// Both orders are asserted because the design depends on their symmetry: the
+// viewer side looks the exe up, the exe side looks the viewer up, and so
+// whichever of the two connections lands last is the one that can complete the
+// pairing. Break that and a session is stuck on legacy JPEG frames for its whole
+// life — in production not a failed test but a remote session an operator cannot
+// use, with one log line as its only trace.
+func TestAdmitDeliversViewerAttachWhateverConnectsFirst(t *testing.T) {
+	// Deliberately no `go h.Run()`. The property is that a connection is usable
+	// the moment the handshake completes, not the moment the hub loop gets
+	// around to it: the hand-off was a send on a buffered channel (100 slots,
+	// 1000 for a distributed hub), so it never waits, and on a box busy
+	// elsewhere the loop can be a whole sweep behind the handshake. A test that
+	// started the loop could not tell those two moments apart — which is how
+	// this survived review: the race is not in the relay, it is in what the
+	// relay does before the hub has been told the relay exists.
+	h := NewHub("", "")
+
+	sess := &models.Session{ID: "sess-1", DeviceID: "target-id", Status: "active"}
+	newExe := func() *Client {
+		return &Client{ID: "remote:target-key", Type: "remote", DeviceKey: "target-key", SendCh: make(chan []byte, 8)}
+	}
+	newViewer := func() *Client {
+		return &Client{ID: "viewer:sess-1", Type: "viewer", DeviceKey: "target-key", SendCh: make(chan []byte, 8), BinCh: make(chan []byte, 4)}
+	}
+
+	// Exe last. A viewer is already attached to this session, so this is the
+	// case the CI log shows failing.
+	h.mu.Lock()
+	h.clients["viewer:sess-1"] = newViewer()
+	h.mu.Unlock()
+
+	exe := newExe()
+	h.admit(exe, sess, nil)
+	if m := readQueued(t, exe); m.Type != "viewer_attach" {
+		t.Fatalf("an exe joining a session that already has a viewer was told %q, want viewer_attach", m.Type)
+	}
+	// Every hop after this one — frames, keyframe requests, viewer_detach,
+	// clipboard — addresses the exe by identity instead of holding this
+	// pointer, so being in the map is part of what "connected" means.
+	if !h.sendRemoteExe("target-key", []byte("probe")) {
+		t.Fatal("the admitted exe is not addressable by device key, so every later message the viewer sends is dropped")
+	}
+
+	// Exe first, viewer last: the same pairing must complete from the other
+	// side, which is the case that has always worked.
+	h2 := NewHub("", "")
+	exeFirst := newExe()
+	h2.admit(exeFirst, sess, nil)
+	if m := readQueued(t, exeFirst); m.Type != "binary_frames" {
+		t.Fatalf("an exe with no viewer attached was told %q, want only binary_frames", m.Type)
+	}
+	if n := len(exeFirst.SendCh); n != 0 {
+		t.Fatalf("an exe with no viewer attached also received %d further message(s), want none", n)
+	}
+	h2.admit(newViewer(), nil, sess)
+	if m := readQueued(t, exeFirst); m.Type != "viewer_attach" {
+		t.Fatalf("an already-connected exe was told %q when its viewer attached, want viewer_attach", m.Type)
+	}
+}
+
+// readQueued returns the next message the hub queued for a client, and says
+// plainly if the hub queued nothing at all — which from outside looks exactly
+// like a peer that never sent anything.
+func readQueued(t *testing.T, c *Client) Message {
+	t.Helper()
+	select {
+	case raw := <-c.SendCh:
+		var m Message
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("the hub queued a message this package cannot parse: %v (%s)", err, raw)
+		}
+		return m
+	default:
+		t.Fatalf("nothing was ever queued for %s", c.ID)
+		return Message{}
 	}
 }
 

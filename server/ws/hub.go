@@ -142,8 +142,9 @@ type RedisPubSub struct {
 
 // Hub manages WebSocket connections and message broadcasting.
 type Hub struct {
-	clients    map[string]*Client
-	register   chan *Client
+	clients map[string]*Client
+	// Registration is synchronous (see `admit`); removal is queued, so the hub
+	// loop stays the only place an entry is dropped.
 	unregister chan *Client
 	broadcast  chan []byte
 	mu         sync.RWMutex
@@ -179,7 +180,6 @@ type alertJob struct {
 func NewHub(webURL, wsOrigins string) *Hub {
 	h := &Hub{
 		clients:    make(map[string]*Client),
-		register:   make(chan *Client, 100),
 		unregister: make(chan *Client, 100),
 		broadcast:  make(chan []byte, 100),
 		instanceID: uuid.New().String(),
@@ -195,7 +195,6 @@ func NewHub(webURL, wsOrigins string) *Hub {
 func NewDistributedHub(redis *RedisPubSub, webURL, wsOrigins string) *Hub {
 	h := &Hub{
 		clients:    make(map[string]*Client),
-		register:   make(chan *Client, 1000),
 		unregister: make(chan *Client, 1000),
 		broadcast:  make(chan []byte, 1000),
 		redis:      redis,
@@ -318,20 +317,6 @@ func (h *Hub) handleRemoteBroadcast(data []byte) {
 func (h *Hub) Run() {
 	for {
 		select {
-		case client := <-h.register:
-			h.mu.Lock()
-			// The client map holds one entry per ID, so a connection that
-			// supersedes another (M7) must take the displaced one off the
-			// role gauge here. Its own unregister arrives later and is
-			// deliberately ignored below, so a gauge decremented only there
-			// would climb by one every time a unit reconnected.
-			if old, ok := h.clients[client.ID]; ok && old != client {
-				metrics.AddGauge(metrics.WSConnectionsActive, metrics.Labels{"role": old.Type}, -1)
-			}
-			h.clients[client.ID] = client
-			h.mu.Unlock()
-			metrics.AddGauge(metrics.WSConnectionsActive, metrics.Labels{"role": client.Type}, 1)
-			log.Printf("ws: client %s registered (%s)", client.ID, client.Type)
 		case client := <-h.unregister:
 			h.mu.Lock()
 			// Only unregister if the currently registered client for this
@@ -360,7 +345,7 @@ func (h *Hub) Run() {
 
 			// Publish to Redis for other instances. Fire-and-forget: run in
 			// a goroutine so a slow/stalled Redis can never block the Run
-			// loop (and thus register/unregister/broadcast processing).
+			// loop (and thus unregister/broadcast processing).
 			if h.redis != nil {
 				env, err := json.Marshal(RemoteBroadcast{Src: h.instanceID, Data: msg})
 				if err != nil {
@@ -379,13 +364,54 @@ func (h *Hub) Run() {
 	}
 }
 
-// admit completes a freshly accepted connection: it hands the client to the hub
-// loop, then tells it and whoever it pairs with what the new connection
-// implies. `ServeHTTP` grew these steps one at a time around the same
-// hand-off; gathering them is what lets the order between the hand-off and the
-// deliveries be said out loud instead of being implied by adjacency.
+// admit puts an accepted connection into the client map and then tells it, and
+// whoever it pairs with, what the new connection implies. The order is the
+// contract: **nothing below the map write may run before the connection is
+// visible**, because every one of those steps asks the hub who else is
+// connected — including the step that asks about the very connection being
+// admitted.
+//
+// This used to hand the client to `Run()` through a buffered channel and
+// continue. A send on a 100-slot (1000 for a distributed hub) buffered channel
+// never waits, so "the hub knows" was a promise with no deadline behind it, and
+// on a machine busy elsewhere the loop was still working through the previous
+// connection while this one's deliveries ran. Two consequences, both observed:
+//
+//   - `TestViewerSessionRelay` failed intermittently, always in `readUntil` and
+//     always after the whole hop budget. The hub's own log said what it had
+//     done, in this order: `viewer_attach for session … not delivered on exe
+//     connect: viewer is attached but the exe is not registered for device
+//     target-key`, then `client remote:target-key registered (remote)`. It
+//     could not find the exe because the exe *was* the connection being
+//     admitted, and that delivery hop came before the registration it depended
+//     on. Nothing retried it, so the session kept streaming legacy JPEGs with
+//     one log line as its only trace, and the test waited for a message that
+//     could no longer arrive (PR #109, run 47239172541, 2026-12-04).
+//   - `TestHubSendToDevice` already polled `IsDeviceConnected` before sending,
+//     commenting that "the dial returning does not mean the hub has registered
+//     the client yet (this was a flaky race)". The tests were taught the
+//     ordering; the production path that sends at connect time never was.
+//
+// `unregister` deliberately stays a queued hand-off. No delivery waits on the
+// other side of a removal in the same goroutine, and the loop's guard — drop the
+// entry only if this exact client is still the registered one — is what makes a
+// dead connection's late unregister harmless to a newer connection that already
+// took the ID. Making removal synchronous would buy nothing and would race that
+// reconnect.
 func (h *Hub) admit(client *Client, remoteSession, viewerSession *models.Session) {
-	h.register <- client
+	h.mu.Lock()
+	// The client map holds one entry per ID, so a connection that supersedes
+	// another (M7) must take the displaced one off the role gauge here: its own
+	// unregister is ignored while a newer connection holds the ID (see the
+	// guard in `Run`), so a gauge
+	// decremented only there would climb by one every time a unit reconnected.
+	if old, ok := h.clients[client.ID]; ok && old != client {
+		metrics.AddGauge(metrics.WSConnectionsActive, metrics.Labels{"role": old.Type}, -1)
+	}
+	h.clients[client.ID] = client
+	h.mu.Unlock()
+	metrics.AddGauge(metrics.WSConnectionsActive, metrics.Labels{"role": client.Type}, 1)
+	log.Printf("ws: client %s registered (%s)", client.ID, client.Type)
 
 	if viewerSession != nil {
 		// The remote exe streams legacy JPEGs for the browser until a

@@ -382,15 +382,12 @@ func TestHubSendToDevice(t *testing.T) {
 	_ = ts
 	conn := dialAgent(t, ts.URL, dev.DeviceKey)
 
-	// The register channel is processed asynchronously by hub.Run(); the
-	// dial returning does not mean the hub has registered the client yet.
-	// Poll instead of asserting immediately (this was a flaky race).
-	deadline := time.Now().Add(hopBudget)
-	for !hub.IsDeviceConnected(dev.DeviceKey) {
-		if time.Now().After(deadline) {
-			t.Fatal("expected device to be considered connected after dialing")
-		}
-		time.Sleep(10 * time.Millisecond)
+	// No settling time, by design. A connection is part of the hub when its
+	// handshake returned, not when the hub loop gets around to it; this used to
+	// poll `IsDeviceConnected` because the register hand-off was a queued send
+	// whose delivery had no deadline ("this was a flaky race"). See `admit`.
+	if !hub.IsDeviceConnected(dev.DeviceKey) {
+		t.Fatal("the dial returned but the hub does not know about the connection yet")
 	}
 	if err := hub.SendToDevice(dev.DeviceKey, "ping", nil); err != nil {
 		t.Fatalf("SendToDevice failed: %v", err)
