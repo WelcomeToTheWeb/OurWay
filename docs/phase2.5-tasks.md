@@ -1,6 +1,12 @@
 # Phase 2.5: The Ops Plane — Task Breakdown
 
-**Status:** Planned
+**Status:** In progress — 2.5-0 (drop-site counters) and 2.5-3 (Linux patch parity) are
+on `main`; the rest of the file is still plan. Status markers were refreshed
+2026-12-04 against `d229b11`, because this header said "Planned" with every box open for
+three weeks **after** both of those delivered (2026-11-19, `ac939e1` and `f49c6b0`).
+Before trusting any box below, check the tree: a file that says what is *intended* is not
+evidence about what *is* — that confusion is what `docs/roadmap-2.x.md` measures against
+`git tag`, `docs/changelog.md` and `server/store/migrate.go` for exactly this reason.
 **Target release:** `v2.5.0`
 **Parent plan:** [`roadmap-2.x.md`](roadmap-2.x.md)
 **Baseline:** `v2.4.x`
@@ -41,8 +47,32 @@ some of them, nothing at others; M10 ("log-and-drop with no metric — degraded
 delivery is invisible") is only half-fixed by definition, because a log line is not
 observable.
 
+> **Delivered 2026-11-19** (`ac939e1`), **and not reflected in the boxes below until
+> 2026-12-04** — which is the exact failure mode this file's "Planned" status created.
+> Verified against the tree:
+>
+> - The 14 raw sites are gone. `server/ws/*.go` now has five `default:` lines total, of
+>   which `hub.go:72` is `trySend` — the one non-blocking send in the package — and
+>   `hub.go:107` is a type switch. Every drop goes through `Hub.drop`,
+>   `Hub.dropLogged` or `Hub.trySend`, and each takes a **named** counter.
+> - `docs/architecture.md` §"Drop sites" lists the sites by counter name (20, one call
+>   site each). §"Declared, not emitted" lists the names the module owns but nothing
+>   moves: `session.start`, `deploy.queued.depth`, `deploy.outcome`, the six
+>   `db.pool.*`. Two belong to 2.5-5/2.5-6. The pool is one call at startup
+>   (`SetDBPool`), and it belongs with 2.5-2 because that is the first surface that
+>   would otherwise show an operator a confident zero.
+> - Logs survived and are rate-limited: `dropLogWindow` (10 s) gating through `AllowLog`,
+>   one line per key per window — `ws.alert_queue.full` and `ws.broadcast.full` being the
+>   storms it exists for.
+>
+> **What is NOT finished:** the first acceptance criterion — a test that fills a **real**
+> send queue and asserts the named counter moved *and* the log line stayed inside its
+> window. `metrics/counters_test.go` proves the registry's own semantics; no `ws` test
+> does it at a drop site. That test is what stops a later refactor from quietly adding an
+> uncounted send, so 2.5-0 is not marked done.
+
 **Do**
-- [ ] A counters module in `server/metrics/` (process-local, mutex-guarded; no new
+- [x] A counters module in `server/metrics/` (process-local, mutex-guarded; no new
       dependency) with named counters and histograms for:
       WS sends dropped by queue-full (per site name), frames dropped for
       unconnected session owners, alert-evaluation queue full, broadcast
@@ -50,12 +80,16 @@ observable.
       alert-engine evaluation latency, session start/end counts, queued-deploy
       depth, deploy outcomes by kind, WS connections by role, active user
       connections, Redis degraded transitions, DB pool open/idle/waiting.
-- [ ] Every one of the 14 sites increments a **named** counter, with the site name
+      *Named and shipped: all of it. Emitted: the WS, ingest, alert, Redis and role
+      set. Not emitted: the four groups named in the record above.*
+- [x] Every one of the 14 sites increments a **named** counter, with the site name
       fixed in code so dashboards and docs can reference it (`ws.broadcast.full`,
       `ws.session_frame.unconnected`, `ws.alert_queue.full`, …).
 - [ ] Counters also drive the console surface (2.5-2), so they are useful without a
       Prometheus install.
-- [ ] Log lines stay, rate-limited (a drop storm must not become a log storm).
+      *Nothing in production reads `metrics.Snapshot()` — its only callers are its own
+      tests. This is the box 2.5-1 and 2.5-2 exist to close.*
+- [x] Log lines stay, rate-limited (a drop storm must not become a log storm).
 
 **Acceptance criteria**
 - A test fills a send queue and asserts the named counter increments and the log
@@ -163,20 +197,33 @@ none of them a metrics library).
 and `rollbackLinuxUpdates` use the pre-deploy state files
 (`savePreDeployState`, `stateFile`) so rollback has something to restore to.
 
+**Record 2026-12-04** — delivered 2026-11-19 (`f49c6b0`), boxes refreshed. Scan, deploy
+and rollback for both sources live in `agent/patch/pacman.go` and
+`agent/patch/zypper.go`; `agent/patch/pkgcmd.go` gives them `exec.CommandContext`
+deadlines (10 m scan / 1 h deploy / 30 s version), `LANG=C`, and a temp file instead of a
+pipe so a chatty solver cannot deadlock the agent. 20 tests in
+`agent/patch/pkgman_test.go` run on a mock package-manager seam against captured output
+in `agent/patch/testdata/` (Arch, Arch rolling, Leap, Tumbleweed). The stated deviation is
+in the source too: apt and yum/dnf exec calls still have **no** deadline.
+
 **Do**
-- [ ] Scan: `pacman -Qu` (+ `checkupdates` where available) and `zypper -q lu`
+- [x] Scan: `pacman -Qu` (+ `checkupdates` where available) and `zypper -q lu`
       parsed into `Update` rows with `Source: "pacman" | "zypper"`, `ExternalID`,
       `KB`, `Severity`, `Category` per the columns migration 3 added.
-- [ ] Deploy: `pacman -U --noconfirm <pkg>` and
+- [x] Deploy: `pacman -U --noconfirm <pkg>` and
       `zypper --non-interactive update <name>` — **only the approved packages**,
       following the existing guard in `deployLinuxUpdates` that refuses an
       unrequested full-system upgrade.
-- [ ] Rollback through the same pre-deploy state mechanism as apt/rpm, reporting
+- [x] Rollback through the same pre-deploy state mechanism as apt/rpm, reporting
       per-package outcomes via `reportResultWithMessage`.
-- [ ] Non-interactive discipline: no TTY prompts, no GPG-prompt hangs, explicit
+      *Per package is true of the account — `rollback did not restore N of M packages:`
+      names each one. Per-package **result codes** are not: `postResult` still emits only
+      `success`/`failed`, so "rolled back except two packages" and "rolled back nothing"
+      are the same row to the server, on every OS. That is 2.5-4's third box.*
+- [x] Non-interactive discipline: no TTY prompts, no GPG-prompt hangs, explicit
       timeouts; a stuck package manager must fail the deployment, not hang the
       agent.
-- [ ] Server side: nothing to change — `Source` is already a string, and
+- [x] Server side: nothing to change — `Source` is already a string, and
       `docs/api.md` documents updates generically. Verify the console's OS
       breakdown and compliance views handle the new sources (2.1.0 grouped them by
       OS).
@@ -196,7 +243,9 @@ and `rollbackLinuxUpdates` use the pre-deploy state files
 
 ## 2.5-4 · macOS rollback, honestly
 
-**Context:** `rollbackMacOSUpdates` (`agent/patch/patch.go:625`) returns
+**Context:** `rollbackMacOSUpdates` (`agent/patch/patch.go:698`; this file said `:625`
+until 2026-12-04 — a line pointer into a file that has since gained pacman and zypper)
+returns
 "macos: automatic rollback is not supported; restore packages manually
 (brew pin/reinstall)". Deploy is `softwareupdate` / `brew` based
 (`deployMacOSUpdates`).
