@@ -492,6 +492,16 @@ published release — `2.4.0` had not been tagged, so 2.3 was the newest line.
 
 ## [2.3.0] - 2026-10-28
 
+> **Why there is no 2.2.0.** The scope planned as release 2.2
+> ([`phase2.2-tasks.md`](phase2.2-tasks.md) — coverage ratchet, agent smoke, audit
+> ledger, retention sweep, per-user request budget) merged on `main` on 2026-10-26/27
+> and was published **inside this release**. `v2.2.0` was never tagged, and no `[2.2.0]`
+> section is being written after the fact: `docs/versioning.md` rule 1 makes the git tag
+> the version, so a tag cut in December 2026 would name a build that never ran anywhere
+> — and `v2.2.0` sorts *below* `v2.3.0`, which agents on the stable channel already
+> auto-update to. `docs/roadmap-2.x.md` carried this as an open question for the owner
+> from 2026-11-19; the answer was given 2026-12-04, and the roadmap row now records it.
+
 ### Added
 - **Clients (tenants) in the data model** — `Client` (name, slug, notes, paused),
   `Device.ClientID` (nullable, indexed), and the `user_clients` junction that

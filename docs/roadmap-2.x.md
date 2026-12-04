@@ -3,26 +3,30 @@
 **Status:** Active
 **Supersedes:** [`docs/roadmap-2.0.md`](roadmap-2.0.md) (kept as the 2.0 record)
 **Baseline:** `v2.1.0`
-**Scope of this document:** the next four minor releases, their scope, and what each
-one must pass before it is tagged.
+**Scope of this document:** the minor releases after `v2.1.0` — their scope, and what
+each must pass before it is tagged. `v2.3.0`, `v2.3.1` and `v2.4.0` have shipped; the
+plan in force is `v2.5.0`.
 
-## Where the four releases actually stand
+## Where the releases actually stand
 
-Measured 2026-11-19 against `git tag`, `docs/changelog.md` and `server/store/migrate.go` — not against this document's own plan, which is what drifted:
+Measured 2026-11-19 against `git tag`, `docs/changelog.md` and `server/store/migrate.go` —
+not against this document's own plan, which is what drifted. Refreshed 2026-12-04 against
+the tree at `d229b11`: the 2.5.0 row was wrong in the direction of *understating* what is
+built, and the 2.2.0 row's open question is now answered:
 
 | Release | State | Evidence |
 |---|---|---|
-| **v2.2.0** | **Scope delivered; never released.** | Every 2.2 scope row below is marked delivered (2026-10-26/27), yet there is no `v2.2.0` tag and no `[2.2.0]` section in `docs/changelog.md`. The releases published between `v2.1.0` and `v2.3.0` are `v2.3.0` (2026-10-28) and `v2.3.1` (2026-11-14). |
+| **v2.2.0** | **Folded into v2.3.0. Never tagged, and no tag will be cut for it — owner's decision, 2026-12-04.** | Its scope rows below were delivered 2026-10-26/27 and published inside `v2.3.0` (2026-10-28). Tags run `v2.1.0` → `v2.3.0` → `v2.3.1` → `v2.4.0`; `docs/changelog.md` has no `[2.2.0]` section and now says why, under `[2.3.0]`. |
 | **v2.3.0** | Shipped, plus maintenance `v2.3.1`. | Migrations 8–11. |
 | **v2.4.0** | Shipped. | 2026-11-15. Migrations 12–17. |
-| **v2.5.0** | Next. **No part implemented.** | `docs/phase2.5-tasks.md`, status "Planned". |
+| **v2.5.0** | Next. **Partly implemented — more than this document used to say.** | Delivered on `main`: 2.5-0's counter layer (every drop site named and counted, `docs/architecture.md` §"Drop sites") and 2.5-3's Linux patch parity (pacman, zypper). Not delivered: `/metrics` (2.5-1 — only its dependency decision is taken), the console health surface (2.5-2), macOS rollback (2.5-4), fleet update posture (2.5-5), queue/window legibility (2.5-6), retention observability as an operator surface and the benchmark artifact (2.5-7), the load proof (2.5-8). `docs/phase2.5-tasks.md` was still marked "Planned" with 43 open boxes; refreshed 2026-12-04 against the tree. |
 
-The 2.2.0 row is a question for the owner, not a fact to fix here: either 2.2's scope
-was deliberately folded into 2.3.0 (in which case this document should say so, and the
-"next four minor releases" framing above is stale), or a release was cut in plan and
-never published (in which case `docs/versioning.md` rule 1 — the git tag is the version
-— was bypassed). Both readings are consistent with the evidence; the repo has not
-recorded which one happened. Say so here rather than invent a changelog section.
+The 2.2.0 question this table used to leave open is answered: 2.2's scope was
+deliberately folded into 2.3.0, so **no `v2.2.0` tag and no retroactive changelog
+section**. `docs/versioning.md` rule 1 makes the git tag the version, so tagging 2.2 now
+would create a version that no binary ever carried, sorting below releases already in
+operators' auto-update lanes. `docs/changelog.md` records the same under `[2.3.0]`.
+Nothing downstream changes as a result: 2.5's scope is exactly as written below.
 
 The open item on the 2.4 line is one thing: the **second vendor interop pass (AD FS)**
 in `docs/phase2.4-tasks.md` §2.4-0. Everything else that file lists as open predates
@@ -188,13 +192,13 @@ what is broken about it (`PRODUCT.md`, Product Principle 5).
 **Task breakdown with acceptance criteria:**
 [`phase2.5-tasks.md`](phase2.5-tasks.md)
 
-| Scope | Detail |
-|---|---|
-| Self-metrics | Counters and histograms for WS drops, full-queue drops, frame throughput, alert-engine latency, session counts, queue depth, deploy outcomes. The 2026-10 review's standing complaint: "no dropped-frame counters anywhere" (`buglist.md` M8, M10). |
-| `/metrics` | Prometheus-format endpoint, documented and optional (auth-scoped). |
-| Console server-health surface | Redis connected/degraded, DB pool, WS connections per instance, queue depth, agent version spread across the fleet, and the update channel each unit is on. |
-| Patch parity | Linux: pacman and zypper (`docs/roadmap-2.0.md` §2.2 promised them; `agent/patch/patch.go` implements apt + yum/dnf only). macOS: rollback support (`agent/patch/patch.go:626` currently refuses). |
-| Fleet update posture | Console view of which agents are on which version and channel, stalled self-updates, and a staged roll-out control. (Built on the ordering rule from `docs/versioning.md`.) |
+| Scope | Detail | Delivered on `main`? |
+|---|---|---|
+| Self-metrics | Counters and histograms for WS drops, full-queue drops, frame throughput, alert-engine latency, session counts, queue depth, deploy outcomes. The 2026-10 review's standing complaint: "no dropped-frame counters anywhere" (`buglist.md` M8, M10). | **Yes for the drop sites** — every WS drop, degradation and ingest site increments a named counter, listed by name in `docs/architecture.md`, logs rate-limited. Not yet counted: queued-deploy depth, deploy outcomes, `session.start`, DB pool (`SetDBPool` still has no caller). |
+| `/metrics` | Prometheus**-format** endpoint, documented and optional (auth-scoped). The dependency question was settled the other way: **hand-rolled exposition, no `client_golang`** — rationale in `phase2.5-tasks.md` §2.5-1. | **No.** Nothing reads `metrics.Snapshot()` outside its own tests, so today the counters are counted and invisible. |
+| Console server-health surface | Redis connected/degraded, DB pool, WS connections per instance, queue depth, agent version spread across the fleet, and the update channel each unit is on. | **No.** The console shows the server version/commit and the request budget (`Layout.tsx`), and retention counters ride along in `GET /api/audit`. That is all of it. |
+| Patch parity | Linux: pacman and zypper (`docs/roadmap-2.0.md` §2.2 promised them; apt + yum/dnf were the only ones implemented, and `rollbackMacOSUpdates` at `agent/patch/patch.go:698` still refuses macOS rollback). | **Linux: yes** — `agent/patch/pacman.go`, `agent/patch/zypper.go`, scan/deploy/rollback, timeouts via `exec.CommandContext`, 20 tests on a mock package-manager seam with captured fixtures (`agent/patch/testdata/`). **macOS rollback: no** — still the blanket refusal, and `postResult` can only say `success`/`failed`, so a partial rollback is not reportable on any OS. |
+| Fleet update posture | Console view of which agents are on which version and channel, stalled self-updates, and a staged roll-out control. (Built on the ordering rule from `docs/versioning.md`.) | **No, and the premise is worse than "not built":** `Device.AgentVersion` is written only at registration, from the **installer's** `--version` argument (`install.sh` defaults it to `1.0.0`), no heartbeat carries it, and `OURWAY_UPDATE_CHANNEL` is never reported to the server. The fleet's actual version is unknown, not merely un-charted. |
 
 **Gate to tag:** standard gate; a load-test run against the 10,000-device
 simulation with the metrics path enabled and **zero** silent drops; patch tests
@@ -224,7 +228,7 @@ Phase 4.3:
 
 ## Explicitly deferred
 
-Deliberately not in 2.x, so the four releases above stay four:
+Deliberately not in 2.x, so the scope above does not grow:
 
 - GraphQL endpoint (roadmap 2.0 marked it "optional, evaluate demand")
 - Native mobile app (roadmap 2.0 open question #4 — deferred to a 3.x decision)
