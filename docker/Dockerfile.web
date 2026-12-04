@@ -22,8 +22,13 @@ WORKDIR /app
 # Copy package files
 COPY web/package.json web/package-lock.json ./
 
-# Install dependencies
-RUN npm ci --only=production=false
+# Install dependencies. Plain `npm ci`: dev dependencies are needed for the
+# `npm run build` below, and they arrive because `NODE_ENV` is unset in this
+# stage — not because of a flag. It used to say `--only=production=false`, which
+# npm rejects as an invalid config value ("Must be one of: null, prod,
+# production") and then ignores. The flag was doing nothing; npm has been known
+# to escalate such warnings to errors, so it is gone rather than kept loud.
+RUN npm ci
 
 # Copy source code
 COPY web/ ./
