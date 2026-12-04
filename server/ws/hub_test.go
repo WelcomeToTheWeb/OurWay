@@ -123,6 +123,41 @@ func dialAgent(t *testing.T, tsURL, key string) *websocket.Conn {
 	return conn
 }
 
+// waitRegistered waits until the hub has filed a connection whose handshake the
+// test has already completed.
+//
+// The dial returning is not that moment, and never was: `websocket.Accept`
+// writes and flushes the 101 response before the handler is told it succeeded,
+// so the client is always ahead of the server by however long the rest of the
+// handler takes. What the fix to that flake changed is the size of the gap
+// (registration is now the first thing done to a connection, instead of coming
+// after the reaper start and a Redis round trip), not the fact that there is
+// one. `TestHubSendToDevice` asserted the server-side fact the instant its dial
+// returned and failed in CI at 0.01s (run 47251841802); waiting for the fact,
+// with a budget that fails loudly when the fact never becomes true, is the
+// honest assertion. The budget is wide by the measurement — the wait has never
+// been seen to cost more than a few milliseconds — so a run that spends all of
+// it means the handler is wedged, which deserves its own failure.
+func waitRegistered(t *testing.T, hub *Hub, id string) {
+	t.Helper()
+	const budget = 2 * time.Second
+	deadline := time.Now().Add(budget)
+	for !hubHas(hub, id) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the hub had not registered %s within %s of its handshake completing", id, budget)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// hubHas reports whether the hub can currently route to an identity. The tests
+// ask it the way `SendToDevice` does, by the ID the connection claimed.
+func hubHas(hub *Hub, id string) bool {
+	hub.mu.RLock()
+	defer hub.mu.RUnlock()
+	return hub.clients[id] != nil
+}
+
 // wsSend writes a Message envelope as JSON.
 func wsSend(t *testing.T, conn *websocket.Conn, msgType string, payload interface{}) {
 	t.Helper()
@@ -389,12 +424,9 @@ func TestHubSendToDevice(t *testing.T) {
 	_ = ts
 	conn := dialAgent(t, ts.URL, dev.DeviceKey)
 
-	// No settling time, by design. A connection is part of the hub when its
-	// handshake returned, not when the hub loop gets around to it; this used to
-	// poll `IsDeviceConnected` because the register hand-off was a queued send
-	// whose delivery had no deadline ("this was a flaky race"). See `admit`.
+	waitRegistered(t, hub, "device:target-key")
 	if !hub.IsDeviceConnected(dev.DeviceKey) {
-		t.Fatal("the dial returned but the hub does not know about the connection yet")
+		t.Fatal("the hub registered the connection and still reports the device offline")
 	}
 	if err := hub.SendToDevice(dev.DeviceKey, "ping", nil); err != nil {
 		t.Fatalf("SendToDevice failed: %v", err)

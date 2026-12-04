@@ -143,8 +143,9 @@ type RedisPubSub struct {
 // Hub manages WebSocket connections and message broadcasting.
 type Hub struct {
 	clients map[string]*Client
-	// Registration is synchronous (see `admit`); removal is queued, so the hub
-	// loop stays the only place an entry is dropped.
+	// Registration happens in the accepting handler, in `register`, before it
+	// goes on to do anything else for that connection; removal is queued, so the
+	// hub loop stays the only place an entry is dropped.
 	unregister chan *Client
 	broadcast  chan []byte
 	mu         sync.RWMutex
@@ -449,18 +450,16 @@ func (h *Hub) Run() {
 	}
 }
 
-// admit puts an accepted connection into the client map and then tells it, and
-// whoever it pairs with, what the new connection implies. The order is the
-// contract: **nothing below the map write may run before the connection is
-// visible**, because every one of those steps asks the hub who else is
-// connected — including the step that asks about the very connection being
-// admitted.
+// register and deliverOnAdmit are the two halves of completing an accepted
+// connection, and they are two functions because they have different answers to
+// one question: how soon can each of them run?
 //
-// This used to hand the client to `Run()` through a buffered channel and
-// continue. A send on a 100-slot (1000 for a distributed hub) buffered channel
-// never waits, so "the hub knows" was a promise with no deadline behind it, and
-// on a machine busy elsewhere the loop was still working through the previous
-// connection while this one's deliveries ran. Two consequences, both observed:
+// Both used to be one step, `admit`, and that step handed the client to `Run()`
+// through a buffered channel and continued. A send on a 100-slot (1000 for a
+// distributed hub) buffered channel never waits, so "the hub knows" was a
+// promise with no deadline behind it, and on a machine busy elsewhere the loop
+// was still working through the previous connection while this one's deliveries
+// ran. Two consequences, both observed:
 //
 //   - `TestViewerSessionRelay` failed intermittently, always in `readUntil` and
 //     always after the whole hop budget. The hub's own log said what it had
@@ -472,10 +471,23 @@ func (h *Hub) Run() {
 //     on. Nothing retried it, so the session kept streaming legacy JPEGs with
 //     one log line as its only trace, and the test waited for a message that
 //     could no longer arrive (PR #109, run 47239172541, 2026-12-04).
-//   - `TestHubSendToDevice` already polled `IsDeviceConnected` before sending,
-//     commenting that "the dial returning does not mean the hub has registered
-//     the client yet (this was a flaky race)". The tests were taught the
-//     ordering; the production path that sends at connect time never was.
+//   - `TestHubSendToDevice` then failed *fast*: 0.01s in CI, run 47251841802,
+//     and 5 times in 40 runs of the same command here (`go test -covermode=atomic
+//     ./ws/`, the shape the coverage ratchet uses, without `-race`). The dial had
+//     returned and the hub did not know about the connection. That is not the
+//     queue coming back: `websocket.Accept` writes and flushes the 101 response
+//     before this handler is told it succeeded, so the peer is always ahead of
+//     the server by however long the rest of the handler takes. The gap cannot
+//     be closed — the `*websocket.Conn` a `Client` needs does not exist until
+//     `Accept` has returned — so it is now one statement wide (registration is
+//     the first thing done to a connection, instead of coming after the reaper
+//     start and the Redis presence claim, a network round trip), and the test
+//     waits for the fact instead of assuming the two instants coincide. The wait
+//     is what CI needed: with the old ordering and the wait in place the failure
+//     did not reappear either, 0 in 60 runs of the ratchet command either way.
+//     The move stays because in a Redis-backed hub the window used to contain
+//     that round trip, and every frame routed to the device during it was
+//     refused with "device not found".
 //
 // `unregister` deliberately stays a queued hand-off. No delivery waits on the
 // other side of a removal in the same goroutine, and the loop's guard — drop the
@@ -483,14 +495,15 @@ func (h *Hub) Run() {
 // dead connection's late unregister harmless to a newer connection that already
 // took the ID. Making removal synchronous would buy nothing and would race that
 // reconnect.
-func (h *Hub) admit(client *Client, remoteSession, viewerSession *models.Session) {
+func (h *Hub) register(client *Client) {
 	h.mu.Lock()
 	// The client map holds one entry per ID, so a connection that supersedes
 	// another (M7) must take the displaced one off the role gauge here: its own
 	// unregister is ignored while a newer connection holds the ID (see the
-	// guard in `Run`), so a gauge
-	// decremented only there would climb by one every time a unit reconnected.
-	if old, ok := h.clients[client.ID]; ok && old != client {
+	// guard in `Run`), so a gauge decremented only there would climb by one
+	// every time a unit reconnected.
+	old := h.clients[client.ID]
+	if old != nil && old != client {
 		metrics.AddGauge(metrics.WSConnectionsActive, metrics.Labels{"role": old.Type}, -1)
 	}
 	h.clients[client.ID] = client
@@ -498,6 +511,24 @@ func (h *Hub) admit(client *Client, remoteSession, viewerSession *models.Session
 	metrics.AddGauge(metrics.WSConnectionsActive, metrics.Labels{"role": client.Type}, 1)
 	log.Printf("ws: client %s registered (%s)", client.ID, client.Type)
 
+	if old != nil && old != client {
+		// M7: the displaced connection is closed outside the lock, so its stale
+		// metrics and heartbeats stop feeding the hub instead of waiting for the
+		// next read deadline to kill them.
+		log.Printf("ws: duplicate connection for %s, closing the older one", client.ID)
+		old.Conn.Close(websocket.StatusPolicyViolation, "superseded by newer connection")
+	}
+}
+
+// deliverOnAdmit tells an accepted connection, and whoever it pairs with, what
+// the new connection implies: a viewer attaching makes the exe switch to the
+// framed protocol, an exe arriving for a session that already has a viewer makes
+// it switch the same way, and an exe is told that this server takes frames as
+// binary messages. It runs after `register`, because every question it asks is
+// answered by the client map — including the question about the connection being
+// admitted — and it cannot run any earlier, because it needs the sessions
+// `ServeHTTP` looked up while authenticating.
+func (h *Hub) deliverOnAdmit(client *Client, remoteSession, viewerSession *models.Session) {
 	if viewerSession != nil {
 		// The remote exe streams legacy JPEGs for the browser until a
 		// viewer attaches; then it switches to the framed protocol.
@@ -848,21 +879,13 @@ func (h *Hub) ServeHTTP(c *gin.Context, store *store.Store, jwtAuth *auth.JWTAut
 		client.BinCh = make(chan []byte, 4)
 	}
 
+	// The connection is part of the hub before anything else this handler still
+	// has to do: see `register` for why the position is the point.
+	h.register(client)
+
 	// Ensure the stale-device reaper is running (no-op after the first start)
 	if clientType == "device" {
 		h.startReaper(store)
-	}
-
-	// M7: a duplicate connection for the same identity supersedes the old
-	// one; close the older conn so its stale metrics/heartbeats stop
-	// feeding the hub before the next read deadline kills it.
-	h.mu.RLock()
-	if old, ok := h.clients[clientID]; ok {
-		h.mu.RUnlock()
-		log.Printf("ws: duplicate connection for %s, closing the older one", clientID)
-		old.Conn.Close(websocket.StatusPolicyViolation, "superseded by newer connection")
-	} else {
-		h.mu.RUnlock()
 	}
 
 	// H2: cross-instance presence. The connection claims a per-device key
@@ -900,7 +923,7 @@ func (h *Hub) ServeHTTP(c *gin.Context, store *store.Store, jwtAuth *auth.JWTAut
 		}()
 	}
 
-	h.admit(client, remoteSession, viewerSession)
+	h.deliverOnAdmit(client, remoteSession, viewerSession)
 	defer func() {
 		h.mu.RLock()
 		current := h.clients[clientID] == client

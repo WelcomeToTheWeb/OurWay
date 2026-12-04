@@ -197,14 +197,12 @@ func TestViewerSessionRelay(t *testing.T) {
 // life — in production not a failed test but a remote session an operator cannot
 // use, with one log line as its only trace.
 func TestAdmitDeliversViewerAttachWhateverConnectsFirst(t *testing.T) {
-	// Deliberately no `go h.Run()`. The property is that a connection is usable
-	// the moment the handshake completes, not the moment the hub loop gets
-	// around to it: the hand-off was a send on a buffered channel (100 slots,
-	// 1000 for a distributed hub), so it never waits, and on a box busy
-	// elsewhere the loop can be a whole sweep behind the handshake. A test that
-	// started the loop could not tell those two moments apart — which is how
-	// this survived review: the race is not in the relay, it is in what the
-	// relay does before the hub has been told the relay exists.
+	// Deliberately no `go h.Run()`, and deliberately the two calls `ServeHTTP`
+	// makes, in its order: registration, then the deliveries that ask the hub
+	// who else is connected. Nothing here needs the hub loop, and starting one
+	// would let an unrelated broadcast answer the assertion. This is how the
+	// bug stayed hidden in review: the race was never in the relay, it was in
+	// what the relay does before the hub has been told the relay exists.
 	h := NewHub("", "")
 
 	sess := &models.Session{ID: "sess-1", DeviceID: "target-id", Status: "active"}
@@ -222,7 +220,8 @@ func TestAdmitDeliversViewerAttachWhateverConnectsFirst(t *testing.T) {
 	h.mu.Unlock()
 
 	exe := newExe()
-	h.admit(exe, sess, nil)
+	h.register(exe)
+	h.deliverOnAdmit(exe, sess, nil)
 	if m := readQueued(t, exe); m.Type != "viewer_attach" {
 		t.Fatalf("an exe joining a session that already has a viewer was told %q, want viewer_attach", m.Type)
 	}
@@ -237,14 +236,17 @@ func TestAdmitDeliversViewerAttachWhateverConnectsFirst(t *testing.T) {
 	// side, which is the case that has always worked.
 	h2 := NewHub("", "")
 	exeFirst := newExe()
-	h2.admit(exeFirst, sess, nil)
+	h2.register(exeFirst)
+	h2.deliverOnAdmit(exeFirst, sess, nil)
 	if m := readQueued(t, exeFirst); m.Type != "binary_frames" {
 		t.Fatalf("an exe with no viewer attached was told %q, want only binary_frames", m.Type)
 	}
 	if n := len(exeFirst.SendCh); n != 0 {
 		t.Fatalf("an exe with no viewer attached also received %d further message(s), want none", n)
 	}
-	h2.admit(newViewer(), nil, sess)
+	viewer := newViewer()
+	h2.register(viewer)
+	h2.deliverOnAdmit(viewer, nil, sess)
 	if m := readQueued(t, exeFirst); m.Type != "viewer_attach" {
 		t.Fatalf("an already-connected exe was told %q when its viewer attached, want viewer_attach", m.Type)
 	}
