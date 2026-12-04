@@ -379,6 +379,50 @@ func (h *Hub) Run() {
 	}
 }
 
+// admit completes a freshly accepted connection: it hands the client to the hub
+// loop, then tells it and whoever it pairs with what the new connection
+// implies. `ServeHTTP` grew these steps one at a time around the same
+// hand-off; gathering them is what lets the order between the hand-off and the
+// deliveries be said out loud instead of being implied by adjacency.
+func (h *Hub) admit(client *Client, remoteSession, viewerSession *models.Session) {
+	h.register <- client
+
+	if viewerSession != nil {
+		// The remote exe streams legacy JPEGs for the browser until a
+		// viewer attaches; then it switches to the framed protocol.
+		if out, err := json.Marshal(Message{Type: "viewer_attach", Payload: map[string]string{"session_id": viewerSession.ID}}); err == nil {
+			// `sendRemoteExe` answers whether the exe is on this instance at
+			// all; the answer used to be thrown away, so "the exe was told to
+			// switch protocols" and "nobody was told anything" were the same
+			// line of output — and the console has no way to tell an operator
+			// that a session will stay on slow frames forever. It is logged,
+			// not counted: this fires when a session cannot work at all, which
+			// is an event to read, not a rate to chart.
+			if !h.sendRemoteExe(client.DeviceKey, out) {
+				log.Printf("ws: viewer_attach for session %s not delivered: no remote exe is connected for device %s", viewerSession.ID, client.DeviceKey)
+			}
+		}
+	}
+	if remoteSession != nil && h.hasViewer(remoteSession.ID) {
+		if out, err := json.Marshal(Message{Type: "viewer_attach", Payload: map[string]string{"session_id": remoteSession.ID}}); err == nil {
+			if !h.sendRemoteExe(client.DeviceKey, out) {
+				log.Printf("ws: viewer_attach for session %s not delivered on exe connect: viewer is attached but the exe is not registered for device %s", remoteSession.ID, client.DeviceKey)
+			}
+		}
+	}
+
+	if remoteSession != nil {
+		// Tell the exe this server accepts binary frame messages; exes
+		// fall back to HTTP frame upload until they hear it, so a newer
+		// exe never streams into an older server that would drop frames.
+		// The drop is counted: a missed announcement is slower frames,
+		// which is otherwise invisible from outside the process.
+		if msg, err := json.Marshal(Message{Type: "binary_frames"}); err == nil {
+			h.trySend(client, metrics.WSSendBinaryFrames, msg)
+		}
+	}
+}
+
 // BroadcastMessage sends a message to all connected clients across all instances.
 func (h *Hub) BroadcastMessage(msgType string, payload interface{}) {
 	msg := Message{Type: msgType, Payload: payload}
@@ -745,41 +789,7 @@ func (h *Hub) ServeHTTP(c *gin.Context, store *store.Store, jwtAuth *auth.JWTAut
 		}()
 	}
 
-	h.register <- client
-	if viewerSession != nil {
-		// The remote exe streams legacy JPEGs for the browser until a
-		// viewer attaches; then it switches to the framed protocol.
-		if out, err := json.Marshal(Message{Type: "viewer_attach", Payload: map[string]string{"session_id": viewerSession.ID}}); err == nil {
-			// `sendRemoteExe` answers whether the exe is on this instance at
-			// all; the answer used to be thrown away, so "the exe was told to
-			// switch protocols" and "nobody was told anything" were the same
-			// line of output — and the console has no way to tell an operator
-			// that a session will stay on slow frames forever. It is logged,
-			// not counted: this fires when a session cannot work at all, which
-			// is an event to read, not a rate to chart.
-			if !h.sendRemoteExe(deviceKey, out) {
-				log.Printf("ws: viewer_attach for session %s not delivered: no remote exe is connected for device %s", viewerSession.ID, deviceKey)
-			}
-		}
-	}
-	if remoteSession != nil && h.hasViewer(remoteSession.ID) {
-		if out, err := json.Marshal(Message{Type: "viewer_attach", Payload: map[string]string{"session_id": remoteSession.ID}}); err == nil {
-			if !h.sendRemoteExe(deviceKey, out) {
-				log.Printf("ws: viewer_attach for session %s not delivered on exe connect: viewer is attached but the exe is not registered for device %s", remoteSession.ID, deviceKey)
-			}
-		}
-	}
-
-	if remoteSession != nil {
-		// Tell the exe this server accepts binary frame messages; exes
-		// fall back to HTTP frame upload until they hear it, so a newer
-		// exe never streams into an older server that would drop frames.
-		// The drop is counted: a missed announcement is slower frames,
-		// which is otherwise invisible from outside the process.
-		if msg, err := json.Marshal(Message{Type: "binary_frames"}); err == nil {
-			h.trySend(client, metrics.WSSendBinaryFrames, msg)
-		}
-	}
+	h.admit(client, remoteSession, viewerSession)
 	defer func() {
 		h.mu.RLock()
 		current := h.clients[clientID] == client
